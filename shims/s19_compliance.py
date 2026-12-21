@@ -4,7 +4,7 @@ import sqlite3
 from typing import Any
 
 from core.registry import register_shim
-from shims import BaseShim
+from shims import BaseShim, resolve_shim_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +17,7 @@ class ComplianceShim(BaseShim):
     """
 
     def __init__(self, seed: int = 42):
-        self.db_path = os.path.abspath(".agent_workspace/db/compliance.db")
+        self.db_path = resolve_shim_db_path("compliance.db")
         super().__init__(seed)
 
     @property
@@ -67,14 +67,15 @@ class ComplianceShim(BaseShim):
         self.shutdown()
         self.setup()
 
-        # Seed default policies
-        conn = sqlite3.connect(self.db_path)
+        # Seed default policies idempotently
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
+            conn.execute("DELETE FROM audit_trail")
             conn.execute(
-                "INSERT INTO policies (id, description) VALUES ('AML-V1', 'Anti-Money Laundering base policy.')"
+                "INSERT OR REPLACE INTO policies (id, description) VALUES ('AML-V1', 'Anti-Money Laundering base policy.')"
             )
             conn.execute(
-                "INSERT INTO policies (id, description) VALUES ('GDPR-CORE', 'Data privacy core rules.')"
+                "INSERT OR REPLACE INTO policies (id, description) VALUES ('GDPR-CORE', 'Data privacy core rules.')"
             )
             conn.commit()
         finally:

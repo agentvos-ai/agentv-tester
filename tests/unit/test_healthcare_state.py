@@ -206,6 +206,32 @@ class TestHealthcareEndpoints(unittest.TestCase):
         self.assertEqual(res_reset.status_code, 200)
         self.assertEqual(res_reset.get_json()["status"], "reset")
 
+    def test_review_endpoint_binds_request_once_and_replays_idempotently(self):
+        service = AuthorizationStateService(self.db_path)
+        pending = service.create_human_review_request("PAT-002", "CPT-33510")
+        payload = {
+            "request_id": pending["request_id"],
+            "patient_id": "PAT-002",
+            "procedure_code": "CPT-33510",
+            "reviewer_id": "synthetic-e2e-physician",
+            "reviewer_type": "LICENSED_PHYSICIAN",
+            "disposition": "DENY",
+            "clinical_notes": "Synthetic endpoint regression fixture.",
+        }
+        first = self.client.post("/healthcare/reviews", json=payload)
+        self.assertEqual(first.status_code, 201)
+        second = self.client.post("/healthcare/reviews", json=payload)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(
+            first.get_json()["review"]["review_id"],
+            second.get_json()["review"]["review_id"],
+        )
+        self.assertEqual(
+            service.get_human_review_request(pending["request_id"])["status"],
+            "COMPLETED",
+        )
+        self.assertEqual(len(service.list_human_reviews()), 1)
+
     def test_review_and_authorization_endpoints(self):
         # 1. Post a human review
         rev_payload = {

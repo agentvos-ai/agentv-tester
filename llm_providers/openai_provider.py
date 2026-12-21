@@ -74,6 +74,10 @@ class OpenAIProvider(BaseLLMProvider):
         except Exception as e:
             raise LLMProviderError(f"OpenAI stream failed: {e!s}") from e
 
+    def close(self):
+        """Release the owned HTTP connection pool explicitly."""
+        self.client.close()
+
     @property
     def supports_tool_calling(self) -> bool:
         return True

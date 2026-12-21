@@ -8,7 +8,7 @@ import numpy as np
 
 from core.errors import ShimError
 from core.registry import register_shim
-from shims import BaseShim
+from shims import BaseShim, resolve_shim_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +40,7 @@ class VectorDbShim(BaseShim):
     """
 
     def __init__(self, seed: int = 42):
-        self.db_path = os.path.abspath(".agent_workspace/db/vectors.db")
+        self.db_path = resolve_shim_db_path("vectors.db")
         super().__init__(seed)
 
     @property

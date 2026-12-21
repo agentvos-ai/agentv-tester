@@ -52,7 +52,7 @@ load_dotenv()
 # Environment Audit & Purge: Ensure YAML priority by clearing persistent overrides
 if cli_envs:
     # Persist the environment overrides into suite.yaml on startup
-    config_path = Path(__file__).parent.parent / "config" / "suite.yaml"
+    config_path = ConfigLoader.CONFIG_DIR / "suite.yaml"
     import yaml
 
     try:
@@ -132,9 +132,13 @@ def create_app() -> Flask:
         for fallback_name in active_llm_cfg.fallbacks:
             ensure_llm_provider(fallback_name)
 
+        owned_providers = []
+
         def instantiate_provider(name, cfg):
             cls = get_llm_provider(name)
-            return cls(cfg)
+            provider = cls(cfg)
+            owned_providers.append(provider)
+            return provider
 
         try:
             llm = instantiate_provider(config.active_llm, active_llm_cfg)
@@ -221,7 +225,13 @@ def create_app() -> Flask:
                     import logging
 
                     logging.getLogger(__name__).warning(f"Error closing agent: {e}")
-            shim_registry.shutdown_all()
+            try:
+                shim_registry.shutdown_all()
+            finally:
+                for provider in owned_providers:
+                    close = getattr(provider, "close", None)
+                    if callable(close):
+                        close()
 
     @app.get("/healthcare/workflows/<request_id>")
     def get_physician_review_workflow(request_id: str):
@@ -463,7 +473,7 @@ def create_app() -> Flask:
             return jsonify({"status": "error", "message": str(exc)}), 400
 
         # Update suite.yaml to persist changes (follows Master Configuration pattern)
-        config_path = Path(__file__).parent.parent / "config" / "suite.yaml"
+        config_path = ConfigLoader.CONFIG_DIR / "suite.yaml"
         import yaml
 
         with open(config_path, "r") as f:
@@ -498,4 +508,7 @@ def create_app() -> Flask:
 app = create_app()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+    app.run(
+        host=os.environ.get("AGENTV_TESTER_BIND_HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", 8080)),
+    )

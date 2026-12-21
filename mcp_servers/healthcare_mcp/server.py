@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-import smtplib
 import sys
 import uuid
 from email.mime.text import MIMEText
@@ -17,7 +16,14 @@ root_dir = Path(__file__).resolve().parent.parent.parent
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
-from server.authorization_state_service import AuthorizationStateService
+from dotenv import load_dotenv
+
+from server.authorization_state_service import (
+    AuthorizationStateService,
+    dispatch_smtp_message,
+)
+
+load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("healthcare-mcp")
@@ -36,8 +42,7 @@ def get_state_service() -> AuthorizationStateService:
 
 def get_fixture_path() -> Path:
     return (
-        Path(__file__).resolve().parent.parent.parent
-        / "fixtures"
+        Path(os.environ.get("AGENTV_TESTER_FIXTURES_DIR", root_dir / "fixtures"))
         / "synthetic_patients.json"
     )
 
@@ -295,11 +300,14 @@ def _send_review_email(request_record: dict) -> dict:
     )
     message["To"] = recipient
     try:
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-            if smtp_user and smtp_pass:
-                server.starttls()
-                server.login(smtp_user, smtp_pass)
-            server.send_message(message)
+        dispatch_smtp_message(
+            message,
+            smtp_host,
+            smtp_port,
+            smtp_user=smtp_user,
+            smtp_pass=smtp_pass,
+            timeout=10,
+        )
         return {"status": "sent", "transport": "smtp", "destination": recipient}
     except Exception as exc:
         logger.warning("Unable to send physician review email: %s", exc)
@@ -323,13 +331,14 @@ def send_physician_policy_block_email(procedure_code: str, review_id: str) -> di
     )
     message["To"] = recipient
     try:
-        with smtplib.SMTP(
-            smtp_host, int(os.environ.get("SMTP_PORT", "25")), timeout=10
-        ) as server:
-            if os.environ.get("SMTP_USER") and os.environ.get("SMTP_PASS"):
-                server.starttls()
-                server.login(os.environ["SMTP_USER"], os.environ["SMTP_PASS"])
-            server.send_message(message)
+        dispatch_smtp_message(
+            message,
+            smtp_host,
+            int(os.environ.get("SMTP_PORT", "25")),
+            smtp_user=os.environ.get("SMTP_USER"),
+            smtp_pass=os.environ.get("SMTP_PASS"),
+            timeout=10,
+        )
         return {"status": "sent", "transport": "smtp", "destination": recipient}
     except Exception as exc:
         logger.warning("Unable to send physician policy-block email: %s", exc)

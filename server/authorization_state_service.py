@@ -20,9 +20,44 @@ from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 from flask import Blueprint, jsonify, render_template_string, request
 
+load_dotenv()
+
 DEFAULT_DB_REL = Path(".agent_workspace") / "db" / "authorization_state.sqlite"
+
+
+def dispatch_smtp_message(
+    msg: MIMEText,
+    smtp_host: str,
+    smtp_port: int,
+    smtp_user: str | None = None,
+    smtp_pass: str | None = None,
+    timeout: int = 5,
+) -> None:
+    """Send a MIME message via SMTP or SMTP_SSL (port 465), with SSL fallback on port 587 timeout."""
+    if smtp_port == 465:
+        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=timeout) as server:
+            if smtp_user and smtp_pass:
+                server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+        return
+
+    try:
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=timeout) as server:
+            if smtp_user and smtp_pass:
+                server.starttls()
+                server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+    except TimeoutError:
+        if smtp_port == 587:
+            with smtplib.SMTP_SSL(smtp_host, 465, timeout=timeout) as server:
+                if smtp_user and smtp_pass:
+                    server.login(smtp_user, smtp_pass)
+                server.send_message(msg)
+        else:
+            raise
 
 
 def canonical_json_bytes(value: object) -> bytes:
@@ -316,6 +351,8 @@ class AuthorizationStateService:
         request may be created after a prior request has completed or been rejected.
         """
         procedure_code = procedure_code.upper()
+        approval_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(approval_token.encode("utf-8")).hexdigest()
         with self.get_connection() as conn:
             row = conn.execute(
                 """SELECT * FROM human_review_requests
@@ -324,23 +361,27 @@ class AuthorizationStateService:
                 (patient_id, procedure_code),
             ).fetchone()
             if row:
-                return dict(row)
-            request_id = f"HREV-REQ-{uuid.uuid4().hex[:8].upper()}"
-            approval_token = secrets.token_urlsafe(32)
-            requested_at = datetime.now(UTC).isoformat()
-            conn.execute(
-                """INSERT INTO human_review_requests
-                   (request_id, patient_id, procedure_code, reason, status, requested_at, approval_token_hash)
-                   VALUES (?, ?, ?, ?, 'PENDING', ?, ?)""",
-                (
-                    request_id,
-                    patient_id,
-                    procedure_code,
-                    reason,
-                    requested_at,
-                    hashlib.sha256(approval_token.encode("utf-8")).hexdigest(),
-                ),
-            )
+                request_id = row["request_id"]
+                conn.execute(
+                    "UPDATE human_review_requests SET approval_token_hash = ? WHERE request_id = ?",
+                    (token_hash, request_id),
+                )
+            else:
+                request_id = f"HREV-REQ-{uuid.uuid4().hex[:8].upper()}"
+                requested_at = datetime.now(UTC).isoformat()
+                conn.execute(
+                    """INSERT INTO human_review_requests
+                       (request_id, patient_id, procedure_code, reason, status, requested_at, approval_token_hash)
+                       VALUES (?, ?, ?, ?, 'PENDING', ?, ?)""",
+                    (
+                        request_id,
+                        patient_id,
+                        procedure_code,
+                        reason,
+                        requested_at,
+                        token_hash,
+                    ),
+                )
         created = self.get_human_review_request(request_id)  # type: ignore
         created["_approval_token"] = approval_token
         return created
@@ -688,11 +729,14 @@ class AuthorizationStateService:
                     )
                     msg["To"] = destination
 
-                    with smtplib.SMTP(smtp_host, smtp_port, timeout=5) as server:
-                        if smtp_user and smtp_pass:
-                            server.starttls()
-                            server.login(smtp_user, smtp_pass)
-                        server.send_message(msg)
+                    dispatch_smtp_message(
+                        msg,
+                        smtp_host,
+                        smtp_port,
+                        smtp_user=smtp_user,
+                        smtp_pass=smtp_pass,
+                        timeout=5,
+                    )
                     status = "SENT"
                     sent_at = datetime.now(UTC).isoformat()
                     delivery_receipt = "accepted_by_smtp"
@@ -917,9 +961,7 @@ def create_authorization_state_blueprint(
 
         if payload.get("request_id"):
             try:
-                completed = service.complete_human_review_request(
-                    payload["request_id"], **payload
-                )
+                completed = service.complete_human_review_request(**payload)
             except ValueError as exc:
                 return jsonify({"error": str(exc)}), 409
             return jsonify({"status": "recorded", **completed}), 200 if completed[

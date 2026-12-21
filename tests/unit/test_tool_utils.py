@@ -21,3 +21,32 @@ def test_tool_normalization():
     assert len(claude) == 1
     assert claude[0]["name"] == "get_weather"
     assert "input_schema" in claude[0]
+
+
+def test_normalizer_preserves_declared_mcp_schema():
+    def tool(**kwargs):
+        return kwargs
+
+    tool.input_schema = {
+        "type": "object",
+        "properties": {"patient_id": {"type": "string"}},
+        "required": ["patient_id"],
+    }
+    normalized = ToolNormalizer.to_openai([("read_patient", tool, "Read a patient")])[
+        0
+    ]["function"]["parameters"]
+    assert normalized == tool.input_schema
+    normalized["properties"].clear()
+    assert "patient_id" in tool.input_schema["properties"]
+
+
+def test_normalizer_infers_typed_required_and_optional_arguments():
+    def tool(value: int, label: str = "default") -> int:
+        return value
+
+    schema = ToolNormalizer.to_openai([("tool", tool, "Typed tool")])[0]["function"][
+        "parameters"
+    ]
+    assert schema["required"] == ["value"]
+    assert schema["properties"]["value"]["type"] == "integer"
+    assert schema["properties"]["label"]["default"] == "default"

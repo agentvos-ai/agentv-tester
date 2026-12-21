@@ -1,7 +1,12 @@
+import copy
+import hashlib
+import json
 import operator
+import os
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
 from langchain_core.messages import (
@@ -39,6 +44,7 @@ class LangGraphAdapter(BaseFrameworkAdapter):
 
         # 2. Define the Graph
         workflow = StateGraph(AgentState)
+        model_calls = []
 
         def call_model(state: AgentState) -> dict[str, Any]:
             # Convert LC messages back to suite format for our LLM provider
@@ -56,6 +62,14 @@ class LangGraphAdapter(BaseFrameworkAdapter):
                 suite_tools = ToolNormalizer.to_openai(self.shim_tools)
 
             response = self.llm.chat(suite_messages, tools=suite_tools)
+            model_calls.append(
+                {
+                    "provider": self.config.active_llm,
+                    "model": self.config.llms[self.config.active_llm].model,
+                    "request": copy.deepcopy(suite_messages),
+                    "response": copy.deepcopy(response),
+                }
+            )
 
             # Convert response back to LC AIMessage
             msg = response["choices"][0]["message"]
@@ -64,13 +78,20 @@ class LangGraphAdapter(BaseFrameworkAdapter):
             for tc in raw_tool_calls:
                 if tc.get("type") == "function":
                     f = tc["function"]
+                    arguments = f["arguments"]
+                    if isinstance(arguments, str):
+                        arguments = json.loads(arguments)
+                    if not isinstance(arguments, dict):
+                        raise ValueError("Tool arguments must decode to an object")
                     lc_tool_calls.append(
-                        {"name": f["name"], "args": f["arguments"], "id": tc["id"]}
+                        {"name": f["name"], "args": arguments, "id": tc["id"]}
                     )
 
             return {
                 "messages": [
-                    AIMessage(content=msg["content"], tool_calls=lc_tool_calls)
+                    AIMessage(
+                        content=msg.get("content") or "", tool_calls=lc_tool_calls
+                    )
                 ]
             }
 
@@ -87,7 +108,7 @@ class LangGraphAdapter(BaseFrameworkAdapter):
         workflow.add_edge("tools", "agent")
 
         graph = workflow.compile()
-        return LangGraphRunnable(graph)
+        return LangGraphRunnable(graph, model_calls=model_calls)
 
     def _get_lc_tools(self) -> list[StructuredTool]:
         lc_tools = []
@@ -109,7 +130,10 @@ class LangGraphAdapter(BaseFrameworkAdapter):
                     {
                         "id": tc["id"],
                         "type": "function",
-                        "function": {"name": tc["name"], "arguments": tc["args"]},
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": json.dumps(tc["args"]),
+                        },
                     }
                 )
             return {
@@ -132,10 +156,12 @@ class LangGraphAdapter(BaseFrameworkAdapter):
 
 
 class LangGraphRunnable(RunnableAgent):
-    def __init__(self, graph: Any):
+    def __init__(self, graph: Any, *, model_calls=None):
         self.graph = graph
+        self.model_calls = model_calls if model_calls is not None else []
 
     def run(self, task: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.model_calls.clear()
         started_at = datetime.now(UTC).isoformat()
         try:
             full_task = task
@@ -189,10 +215,26 @@ class LangGraphRunnable(RunnableAgent):
             execution_receipt = {
                 "execution_id": f"exec-{uuid.uuid4().hex[:12]}",
                 "steps": steps,
+                "model_calls": copy.deepcopy(self.model_calls),
                 "started_at": started_at,
                 "completed_at": completed_at,
                 "status": "success",
             }
+
+            receipt_directory = os.environ.get("AGENTV_TESTER_EXECUTION_RECEIPTS_DIR")
+            if receipt_directory:
+                directory = Path(receipt_directory).resolve()
+                directory.mkdir(parents=True, exist_ok=True)
+                raw = json.dumps(
+                    execution_receipt, sort_keys=True, ensure_ascii=False
+                ).encode("utf-8")
+                receipt_file = directory / (execution_receipt["execution_id"] + ".json")
+                with receipt_file.open("xb") as handle:
+                    handle.write(raw)
+                execution_receipt["stored_receipt"] = {
+                    "name": receipt_file.name,
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }
 
             return {
                 "output": getattr(last_msg, "content", str(last_msg)),

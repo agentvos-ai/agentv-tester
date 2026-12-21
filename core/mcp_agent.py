@@ -2,6 +2,7 @@ import inspect
 import logging
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field, create_model
@@ -80,7 +81,13 @@ class BaseMCPAgent(BaseAgent):
         # Start MCP client using chosen transport
         self._mcp_client = MCPClient(
             command=sys.executable,
-            args=[self.mcp_server_script],
+            args=[
+                str(
+                    (
+                        Path(__file__).resolve().parent.parent / self.mcp_server_script
+                    ).resolve()
+                )
+            ],
             transport=self.mcp_transport,
             env=dict(os.environ),
         )

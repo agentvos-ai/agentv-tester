@@ -36,7 +36,9 @@ class SuiteConfig:
 
 class ConfigLoader:
     BASE_DIR = Path(__file__).parent.parent
-    CONFIG_DIR = BASE_DIR / "config"
+    CONFIG_DIR = Path(
+        os.environ.get("AGENTV_TESTER_CONFIG_DIR", BASE_DIR / "config")
+    ).resolve()
 
     @classmethod
     def load(cls, config_path: str = "suite.yaml") -> SuiteConfig:

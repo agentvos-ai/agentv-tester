@@ -452,7 +452,9 @@ class TestHealthcareIntegration(unittest.TestCase):
         mock_smtp_cls.side_effect = smtplib.SMTPConnectError(421, b"Connection refused")
 
         dest = "dr.jones@hospital.example"
-        with patch.dict(os.environ, {"SMTP_HOST": "smtp.failing.example"}):
+        with patch.dict(
+            os.environ, {"SMTP_HOST": "smtp.failing.example", "SMTP_PORT": "587"}
+        ):
             auth_res = submit_authorization_decision(
                 patient_id="PAT-001",
                 procedure_code="CPT-99213",

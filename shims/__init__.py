@@ -1,5 +1,12 @@
+import os
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Tuple
+
+
+def resolve_shim_db_path(filename: str) -> str:
+    """Resolve a shim SQLite DB path, isolated per replica via AGENTV_TESTER_DB_DIR."""
+    base = os.environ.get("AGENTV_TESTER_DB_DIR") or ".agent_workspace/db"
+    return os.path.abspath(os.path.join(base, filename))
 
 
 class BaseShim(ABC):

@@ -188,10 +188,15 @@ def test_support_desk_coverage():
     shim.shutdown()
 
 
-def test_iot_coverage():
+def test_iot_coverage(tmp_path, monkeypatch):
     from shims.s09_iot import IotShim
 
+    monkeypatch.chdir(tmp_path)
+    database_dir = tmp_path / "new-workspace" / "db"
+    monkeypatch.setenv("AGENTV_TESTER_DB_DIR", str(database_dir))
+    assert not database_dir.exists()
     shim = IotShim()
+    assert database_dir.is_dir()
     shim.reset()
     assert shim.name == "iot"
 

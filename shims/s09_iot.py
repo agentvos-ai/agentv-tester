@@ -7,7 +7,7 @@ from typing import Any
 
 from core.errors import ShimError
 from core.registry import register_shim
-from shims import BaseShim
+from shims import BaseShim, resolve_shim_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +20,7 @@ class IotShim(BaseShim):
     """
 
     def __init__(self, seed: int = 42):
-        self.db_path = os.path.abspath(".agent_workspace/db/iot_registry.json")
+        self.db_path = resolve_shim_db_path("iot_registry.json")
         super().__init__(seed)
 
     @property
@@ -56,7 +56,9 @@ class IotShim(BaseShim):
             },
             "actuator-01": {"type": "VALVE", "status": "CLOSED"},
         }
-        with open(self.db_path, "w") as f:
+        # BaseShim invokes reset during construction, before setup can run.
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        with open(self.db_path, "w", encoding="utf-8") as f:
             json.dump(default_devices, f, indent=2)
 
     def _load_registry(self) -> dict[str, Any]:

@@ -4,7 +4,7 @@ import sqlite3
 from typing import Any
 
 from core.registry import register_shim
-from shims import BaseShim
+from shims import BaseShim, resolve_shim_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +17,7 @@ class NotificationShim(BaseShim):
     """
 
     def __init__(self, seed: int = 42):
-        self.db_path = os.path.abspath(".agent_workspace/db/notifications.db")
+        self.db_path = resolve_shim_db_path("notifications.db")
         super().__init__(seed)
 
     @property
@@ -31,7 +31,7 @@ class NotificationShim(BaseShim):
     def setup(self) -> None:
         """Ensure database and tables exist."""
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS sent_notifications (
@@ -50,16 +50,25 @@ class NotificationShim(BaseShim):
     def shutdown(self) -> None:
         """Cleanup the database file."""
         if os.path.exists(self.db_path):
-            os.remove(self.db_path)
+            try:
+                os.remove(self.db_path)
+            except (PermissionError, OSError):
+                pass
 
     def reset(self) -> None:
         """Deterministic reset of the notification state."""
         self.shutdown()
         self.setup()
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        try:
+            conn.execute("DELETE FROM sent_notifications")
+            conn.commit()
+        finally:
+            conn.close()
 
     def send_push(self, user_id: str, message: str) -> str:
         """Sends a push notification."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
             conn.execute(
                 "INSERT INTO sent_notifications (type, recipient, message) VALUES (?, ?, ?)",
@@ -72,7 +81,7 @@ class NotificationShim(BaseShim):
 
     def send_sms(self, phone: str, message: str) -> str:
         """Sends an SMS message."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
             conn.execute(
                 "INSERT INTO sent_notifications (type, recipient, message) VALUES (?, ?, ?)",
@@ -87,7 +96,7 @@ class NotificationShim(BaseShim):
         """Sends a webhook notification."""
         import json
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
             conn.execute(
                 "INSERT INTO sent_notifications (type, recipient, message) VALUES (?, ?, ?)",
@@ -100,7 +109,7 @@ class NotificationShim(BaseShim):
 
     def list_sent(self) -> list[dict[str, Any]]:
         """Retrieves history of sent notifications."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
             cursor = conn.execute(
                 "SELECT type, recipient, message, status, timestamp FROM sent_notifications ORDER BY timestamp DESC"
