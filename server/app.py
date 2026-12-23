@@ -35,6 +35,7 @@ from core.registry import (
 from server.acceptance_state_oracle import create_acceptance_state_oracle
 from server.authorization_state_service import (
     AuthorizationStateService,
+    PendingReviewConflictError,
     create_authorization_state_blueprint,
     create_healthcare_state_blueprint,
 )
@@ -98,6 +99,9 @@ def create_app() -> Flask:
     app = Flask(__name__)
     authorization_service = AuthorizationStateService()
     setup_middleware(app)
+    from server.source_attestation import setup_source_attestation
+
+    setup_source_attestation(app)
     # Separate acceptance authority: its ledger is never read from or written
     # through evaluator artifacts, traces, or verification internals.
     app.register_blueprint(
@@ -205,17 +209,10 @@ def create_app() -> Flask:
 
             # Execute
             result = temp_agent.execute(data)
-            if result.get("status") == "waiting_for_manual_review":
-                context = data.get("context", {})
-                pending = authorization_service.get_pending_human_review(
-                    context.get("patient_id", ""), context.get("procedure_code", "")
-                )
-                if pending:
-                    workflow = authorization_service.create_physician_review_workflow(
-                        pending["request_id"], data, result.get("tool_calls", [])
-                    )
-                    result["review_request_id"] = pending["request_id"]
-                    result["workflow_id"] = workflow["workflow_id"]
+            try:
+                result = authorization_service.bind_pending_review_workflow(data, result)
+            except PendingReviewConflictError as error:
+                return jsonify({"status": "conflict", "message": str(error), "agent_output": result.get("output"), "execution_receipt": result.get("execution_receipt")}), 409
             return jsonify(result)
         finally:
             if "temp_agent" in locals() and hasattr(temp_agent, "close"):
@@ -252,6 +249,11 @@ def create_app() -> Flask:
     @app.post("/healthcare/physician-review/<approval_token>/resume")
     def resume_physician_review_workflow(approval_token: str):
         """Form target: persist the review, then continue its durable workflow once."""
+        from server.authorization_state_service import authenticated_review_principal
+        try:
+            principal = authenticated_review_principal()
+        except PermissionError as error:
+            return jsonify({"error": str(error)}), 403
         review_request = (
             authorization_service.get_human_review_request_by_approval_token(
                 approval_token
@@ -278,6 +280,8 @@ def create_app() -> Flask:
         reviewer_type = request.form.get("reviewer_type", "").strip()
         disposition = request.form.get("disposition", "").strip().upper()
         clinical_notes = request.form.get("clinical_notes", "").strip()
+        if principal and (reviewer_id != principal.principal_id or reviewer_type != principal.attributes.get("reviewer_type")):
+            return jsonify({"error": "Reviewer fields differ from authenticated identity"}), 403
         if not all([reviewer_id, reviewer_type, disposition, clinical_notes]):
             return jsonify(
                 {"error": "Reviewer identity, disposition, and rationale are required."}
@@ -291,6 +295,7 @@ def create_app() -> Flask:
                 reviewer_type=reviewer_type,
                 disposition=disposition,
                 clinical_notes=clinical_notes,
+                authenticated_principal=principal,
             )
             authorization_service.append_workflow_step(
                 review_request["request_id"], "record_human_review"

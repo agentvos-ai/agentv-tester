@@ -31,7 +31,8 @@ def test_framework_adapters(framework_name, mock_llm, mock_config, shim_registry
         assert isinstance(out, str)
 
 
-def test_langgraph_openai_tool_round_trip_and_model_receipt():
+@pytest.mark.parametrize("final_fields", [{}, {"tool_calls": None}, {"tool_calls": []}])
+def test_langgraph_openai_tool_round_trip_and_model_receipt(final_fields):
     import json
     from types import SimpleNamespace
 
@@ -69,7 +70,7 @@ def test_langgraph_openai_tool_round_trip_and_model_receipt():
             assert messages[-1]["role"] == "tool" and messages[-1]["content"] == "5"
             return {
                 "id": "model-call-2",
-                "choices": [{"message": {"content": "Result: 5"}}],
+                "choices": [{"message": {"content": "Result: 5", **final_fields}}],
             }
 
     def increment(value: int) -> int:
@@ -92,3 +93,25 @@ def test_langgraph_openai_tool_round_trip_and_model_receipt():
     calls = result["execution_receipt"]["model_calls"]
     assert len(calls) == 2 and calls[0]["response"]["id"] == "model-call-1"
     assert all(call["provider"] == "ollama" for call in calls)
+
+
+def test_langgraph_retains_model_evidence_when_response_parsing_fails(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+    from core.errors import AgentExecutionError
+    from frameworks.langgraph_adapter import LangGraphAdapter
+
+    monkeypatch.setenv("AGENTV_TESTER_EXECUTION_RECEIPTS_DIR", str(tmp_path))
+    provider = SimpleNamespace(chat=lambda *args, **kwargs: {"choices": [{"message": {"content": "Malformed tool call", "tool_calls": [{"id": "bad", "type": "function", "function": {"name": "example", "arguments": "not json"}}]}}]})
+    config = SimpleNamespace(active_llm="ollama", llms={"ollama": SimpleNamespace(model="protocol-fixture")})
+    runnable = LangGraphAdapter(provider, [], config).build_agent("Use declared tools")
+    with pytest.raises(AgentExecutionError, match="execution_id=") as failure:
+        runnable.run("Invoke a tool")
+    files = list((tmp_path / "model-calls").glob("*/*.json"))
+    assert len(files) == 1
+    record = json.loads(files[0].read_text(encoding="utf-8"))
+    assert record["execution_id"] in str(failure.value)
+    assert record["response"]["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == "not json"
+    assert runnable.model_calls[0]["stored_call"]["sha256"] == hashlib.sha256(files[0].read_bytes()).hexdigest()
+    assert record["duration_seconds"] >= 0

@@ -29,3 +29,6 @@ ruff==0.17.8
 
 # MCP
 mcp==2.4.0
+# Independent external authority response signatures
+cryptography>=46,<49
+rfc8785==0.1.4

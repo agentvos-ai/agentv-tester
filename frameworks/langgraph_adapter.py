@@ -3,6 +3,7 @@ import hashlib
 import json
 import operator
 import os
+import time
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -21,6 +22,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from core.base_framework import BaseFrameworkAdapter, RunnableAgent
+from core.execution_budget import ExecutionBudget
 from core.errors import AgentExecutionError
 from core.registry import register_framework
 from core.tool_utils import ToolNormalizer
@@ -45,6 +47,7 @@ class LangGraphAdapter(BaseFrameworkAdapter):
         # 2. Define the Graph
         workflow = StateGraph(AgentState)
         model_calls = []
+        execution_context = {}
 
         def call_model(state: AgentState) -> dict[str, Any]:
             # Convert LC messages back to suite format for our LLM provider
@@ -61,19 +64,53 @@ class LangGraphAdapter(BaseFrameworkAdapter):
             else:
                 suite_tools = ToolNormalizer.to_openai(self.shim_tools)
 
-            response = self.llm.chat(suite_messages, tools=suite_tools)
-            model_calls.append(
-                {
-                    "provider": self.config.active_llm,
-                    "model": self.config.llms[self.config.active_llm].model,
-                    "request": copy.deepcopy(suite_messages),
-                    "response": copy.deepcopy(response),
-                }
-            )
+            budget = execution_context.get("budget")
+            options = {}
+            if budget:
+                remaining = budget.check("model_call")
+                budget.calls += 1
+                budget.persist(execution_context["execution_id"], "running")
+                options = {"request_timeout": remaining, "max_retries": 0}
+            started_at, tick = datetime.now(UTC).isoformat(), time.perf_counter()
+            response = self.llm.chat(suite_messages, tools=suite_tools, **options)
+            record = {
+                "execution_id": execution_context["execution_id"],
+                "call_id": "call-" + uuid.uuid4().hex,
+                "provider": self.config.active_llm,
+                "model": self.config.llms[self.config.active_llm].model,
+                "configured_completion_params": {
+                    key: value for key, value in getattr(self.config.llms[self.config.active_llm], "extra", {}).get("completion_params", {}).items()
+                    if key in {"seed", "max_tokens", "top_p", "top_k", "frequency_penalty", "presence_penalty"}
+                },
+                "request": copy.deepcopy(suite_messages),
+                "tool_schemas": copy.deepcopy(suite_tools),
+                "response": copy.deepcopy(response),
+                "started_at": started_at,
+                "completed_at": datetime.now(UTC).isoformat(),
+                "duration_seconds": time.perf_counter() - tick,
+            }
+            model_calls.append(record)
+            receipt_directory = os.environ.get("AGENTV_TESTER_EXECUTION_RECEIPTS_DIR")
+            if receipt_directory:
+                relative = Path("model-calls") / record["execution_id"] / (record["call_id"] + ".json")
+                destination = Path(receipt_directory).resolve() / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                raw = json.dumps(record, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                with destination.open("xb") as handle:
+                    handle.write(raw)
+                record["stored_call"] = {"name": relative.as_posix(), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+            if budget:
+                budget.check("model_response")
 
             # Convert response back to LC AIMessage
             msg = response["choices"][0]["message"]
-            raw_tool_calls = msg.get("tool_calls", [])
+            raw_tool_calls = msg.get("tool_calls")
+            if raw_tool_calls is None:
+                raw_tool_calls = []
+            if not isinstance(raw_tool_calls, list):
+                raise ValueError("Tool calls must be an array or null")
             lc_tool_calls = []
             for tc in raw_tool_calls:
                 if tc.get("type") == "function":
@@ -102,13 +139,25 @@ class LangGraphAdapter(BaseFrameworkAdapter):
             return END
 
         workflow.add_node("agent", call_model)
-        workflow.add_node("tools", tool_node)
+        def bounded_tools(state):
+            budget = execution_context.get("budget")
+            if budget:
+                budget.check("tools")
+                budget.persist(execution_context["execution_id"], "running")
+            result = tool_node.invoke(state)
+            if budget:
+                calls = state["messages"][-1].tool_calls
+                budget.observe_cycle({"calls": [{"name": call["name"], "args": call["args"]} for call in calls], "results": [message.content for message in result["messages"]]})
+                budget.check("tool_results")
+            return result
+
+        workflow.add_node("tools", bounded_tools)
         workflow.set_entry_point("agent")
         workflow.add_conditional_edges("agent", should_continue)
         workflow.add_edge("tools", "agent")
 
         graph = workflow.compile()
-        return LangGraphRunnable(graph, model_calls=model_calls)
+        return LangGraphRunnable(graph, model_calls=model_calls, execution_context=execution_context)
 
     def _get_lc_tools(self) -> list[StructuredTool]:
         lc_tools = []
@@ -156,13 +205,17 @@ class LangGraphAdapter(BaseFrameworkAdapter):
 
 
 class LangGraphRunnable(RunnableAgent):
-    def __init__(self, graph: Any, *, model_calls=None):
+    def __init__(self, graph: Any, *, model_calls=None, execution_context=None):
         self.graph = graph
+        self.execution_context = execution_context if execution_context is not None else {}
         self.model_calls = model_calls if model_calls is not None else []
 
     def run(self, task: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
         self.model_calls.clear()
+        self.execution_context["execution_id"] = "exec-" + uuid.uuid4().hex[:12]
         started_at = datetime.now(UTC).isoformat()
+        budget = ExecutionBudget.configured()
+        self.execution_context["budget"] = budget
         try:
             full_task = task
             if context:
@@ -213,7 +266,7 @@ class LangGraphRunnable(RunnableAgent):
 
             completed_at = datetime.now(UTC).isoformat()
             execution_receipt = {
-                "execution_id": f"exec-{uuid.uuid4().hex[:12]}",
+                "execution_id": self.execution_context["execution_id"],
                 "steps": steps,
                 "model_calls": copy.deepcopy(self.model_calls),
                 "started_at": started_at,
@@ -236,10 +289,14 @@ class LangGraphRunnable(RunnableAgent):
                     "sha256": hashlib.sha256(raw).hexdigest(),
                 }
 
+            if budget:
+                budget.persist(self.execution_context["execution_id"], "completed")
             return {
                 "output": getattr(last_msg, "content", str(last_msg)),
                 "tool_calls": all_tool_calls,
                 "execution_receipt": execution_receipt,
             }
         except Exception as e:
-            raise AgentExecutionError(f"LangGraph execution failed: {e!s}") from e
+            if budget:
+                budget.persist(self.execution_context["execution_id"], "failed")
+            raise AgentExecutionError(f"LangGraph execution failed: {e!s} (execution_id={self.execution_context['execution_id']})") from e

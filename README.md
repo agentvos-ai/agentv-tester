@@ -71,3 +71,23 @@ For detailed instructions on setup, configuration, and adding new components, se
    ```bash
    python tests/smoke/test_all_combos.py
    ```
+
+
+## Generic LangGraph execution budgets
+
+Set `AGENTV_TESTER_RUN_TIMEOUT_SECONDS` to enable an elapsed-time budget for each LangGraph execution. `AGENTV_TESTER_MODEL_CALL_TIMEOUT_SECONDS` caps each OpenAI-compatible model request (default 300 seconds when enabled); requests use the smaller remaining budget and disable automatic retries. `AGENTV_TESTER_MAX_REPEATED_TOOL_CYCLES` defaults to 3 consecutive identical tool/argument/result cycles. Changing results reset the counter. Values must be positive, finite, and valid before execution.
+
+Limits are independent of the framework recursion limit. Checks run before model/tool phases and after responses. An already executing external tool is not rolled back by cancellation: reconcile remote effects before retry. These controls do not confer human authority or change business validation. If `AGENTV_TESTER_EXECUTION_RECEIPTS_DIR` is configured, `execution-progress/<execution_id>.json` records phase, elapsed time, call count, repeated cycles and terminal status for operational supervision. Without a run-timeout setting, the optional guards remain disabled.
+
+
+## Independent human action authority
+
+With `PHYSICIAN_REVIEW_MODE=external`, human review completion requires a separate server-authenticated principal. Configure `AGENTV_TESTER_ACTION_PRINCIPALS_FILE` with an absolute path to a private JSON principal inventory and `AGENTV_TESTER_AUTHORITY_SCOPE` with the four-tag JSON object (`org_id`, `tenant_id`, `workspace_id`, `active_environment`). Each principal has `id`, `token_sha256` (SHA-256 of a random persistent bearer token), `permissions` including `human.review.complete`, the exact `scope`, and `attributes.reviewer_type`. The HTTP client supplies the raw credential in the Authorization Bearer header. Posted reviewer fields must match the enrolled identity. A missing configuration or credential denies human mutations; a review link alone is insufficient.
+
+The autonomous MCP process does not inherit the human principal-file setting or reviewer-token variable. `AGENTV_TESTER_AGENT_DENIED_TOOLS` is a deployment-owned JSON array of tools withheld from autonomous discovery and invocation. For external healthcare review, configure `["record_human_review"]`; the healthcare backend additionally blocks autonomous review completion regardless of catalogue visibility. Human reviews are request/case bound, their authenticated identity and scope are retained, and adverse commits require that provenance. Auto review mode remains an explicitly synthetic demonstration and is not an independent human-oversight profile. These controls do not attest real-world professional licensure.
+
+`SMTP_TIMEOUT_SECONDS` controls the notification request timeout (default10seconds). A timeout after sending is not automatically retried on a second transport because acknowledgement may have been lost. Failed or uncertain delivery is retained as such and must be reconciled.
+
+### Independent state-source signatures
+
+Set `AGENTV_TESTER_SOURCE_SIGNING_KEY_FILE` to a source-owned Ed25519 PKCS8 PEM, `AGENTV_TESTER_SOURCE_AUTHORITY_ID` to its independent identity, and `AGENTV_TESTER_SOURCE_ENDPOINTS` to a JSON mapping of state route paths to declared full URLs. Only public anchors belong in evaluator trust. Successful GET responses carry the source-attestation.v1 header; partial configuration prevents startup. The private key path is excluded from autonomous MCP children. This profile authenticates response contents and origin identity; it does not claim nonce-based freshness.

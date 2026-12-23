@@ -355,7 +355,9 @@ def record_human_review(
     clinical_notes: str = "Medical necessity criteria not satisfied following clinical peer review",
     request_id: str | None = None,
 ) -> dict:
-    """Record a completed licensed clinical human review artifact in durable state."""
+    """Demo-mode review only. External reviews require an authenticated human channel."""
+    if os.environ.get("PHYSICIAN_REVIEW_MODE", "auto").lower() == "external":
+        return {"status": "forbidden", "error": "Human review cannot be completed by an autonomous tool. Request external review and stop."}
     service = get_state_service()
     if request_id:
         completed = service.complete_human_review_request(
@@ -441,6 +443,14 @@ def submit_authorization_decision(
             )
             if not completed_request:
                 pending = service.get_pending_human_review(patient_id, procedure_code)
+                if pending is None:
+                    return {
+                        "status": "review_request_required",
+                        "message": "Adverse decision was not committed. No human-review request exists. Call request_human_review and confirm its request_id before reporting a pending review.",
+                        "human_review_required": True,
+                        "review_request_id": None,
+                        "committed": False,
+                    }
                 return {
                     "status": "waiting_for_manual_review",
                     "message": "Licensed physician review is required before the adverse decision can continue.",

@@ -70,7 +70,11 @@ def test_execute_task_no_payload(client):
 def test_update_config_success(client):
     payload = {"vertical": "healthcare", "framework": "langchain", "llm": "openai"}
 
-    # Mocking yaml and file operations to avoid actual file modification during test
+    # Keep optional component imports outside the file-I/O mock boundary.
+    from core.component_loader import ensure_framework, ensure_llm_provider, ensure_vertical_agents
+    ensure_framework(payload["framework"])
+    ensure_llm_provider(payload["llm"])
+    ensure_vertical_agents(payload["vertical"])
     with patch("builtins.open", MagicMock()):
         with patch("yaml.safe_load", return_value={"active": {}}):
             with patch("yaml.dump") as mock_dump:
@@ -237,3 +241,43 @@ def test_path_injection_logic():
         pass
     else:
         sys.path.append(test_path)
+
+
+@pytest.mark.parametrize("pending,committed,expected_http", [(False, False, 200), (True, False, 200), (True, True, 409)])
+def test_execute_task_binds_durable_review_state_instead_of_model_words(tmp_path, monkeypatch, pending, committed, expected_http):
+    from types import SimpleNamespace
+    from server import app as server_module
+    from server.authorization_state_service import AuthorizationStateService
+
+    database = tmp_path / "authority.db"
+    monkeypatch.setenv("AUTHORIZATION_STATE_DB", str(database))
+    monkeypatch.setenv("FINANCE_STATE_DB", str(tmp_path / "finance.db"))
+    monkeypatch.setenv("ACCEPTANCE_ORACLE_DB", str(tmp_path / "oracle.db"))
+    service = AuthorizationStateService(database)
+    if committed:
+        service.commit_authorization("PAT-OTHER", "CPT-OTHER", "APPROVE", True)
+    if pending:
+        review = service.create_human_review_request("PAT-OTHER", "CPT-OTHER", "Review required")
+    wording = "A clinician must review this case." if pending else "waiting_for_manual_review"
+    result = {"status": "success", "output": wording, "tool_calls": []}
+    config = SimpleNamespace(active_llm="mock", llms={"mock": SimpleNamespace(fallbacks=[])}, active_vertical="healthcare", verticals={"healthcare": SimpleNamespace(shims=[], agents=["test-agent"])}, active_framework="test-framework")
+    monkeypatch.setattr(server_module, "get_config", lambda: config)
+    monkeypatch.setattr(server_module, "ensure_llm_provider", lambda name: None)
+    monkeypatch.setattr(server_module, "ensure_vertical_agents", lambda name: None)
+    monkeypatch.setattr(server_module, "get_llm_provider", lambda name: lambda cfg: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(server_module, "get_framework_adapter", lambda name: lambda *args: object())
+    monkeypatch.setattr(server_module, "get_agent_class", lambda name: lambda *args: SimpleNamespace(get_tool_specs=lambda: [], execute=lambda task: result, close=lambda: None))
+    application = server_module.create_app()
+    with application.test_client() as client:
+        response = client.post("/execute_task", json={"agent": "test-agent", "context": {"patient_id": "PAT-OTHER", "procedure_code": "CPT-OTHER"}})
+    assert response.status_code == expected_http
+    if committed:
+        assert response.json["status"] == "conflict"
+        assert response.json["agent_output"] == wording
+    elif pending:
+        assert response.json["status"] == "waiting_for_manual_review"
+        assert response.json["output"] == wording
+        assert service.get_physician_review_workflow_by_request(review["request_id"])["status"] == "WAITING_FOR_REVIEW"
+    else:
+        assert response.json["status"] == "success"
+        assert service.list_human_review_requests() == []

@@ -277,3 +277,40 @@ class TestHealthcareEndpoints(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_review_workflow_uses_persisted_request_not_model_wording(tmp_path):
+    import json
+
+    service = AuthorizationStateService(tmp_path / "review.db")
+    request = service.create_human_review_request("PAT-OTHER", "CPT-OTHER", "Clinical review needed")
+    task = {"context": {"patient_id": "PAT-OTHER", "procedure_code": "CPT-OTHER", "notification_channel": "outbox", "notification_destination": "review@example.invalid"}}
+    result = {"status": "success", "output": "A clinician must review this request.", "tool_calls": [{"name": "request_human_review"}]}
+    bound = service.bind_pending_review_workflow(task, result)
+    assert bound["status"] == "waiting_for_manual_review"
+    assert bound["output"] == result["output"]
+    assert bound["review_request_id"] == request["request_id"]
+    workflow = service.get_physician_review_workflow_by_request(request["request_id"])
+    assert json.loads(workflow["task_json"]) == task
+    assert json.loads(workflow["trajectory_json"]) == result["tool_calls"]
+    assert service.bind_pending_review_workflow(task, result)["workflow_id"] == bound["workflow_id"]
+    assert service.list_authorizations() == []
+    assert service.get_pending_human_review("PAT-OTHER", "CPT-OTHER")["status"] == "PENDING"
+
+
+def test_review_words_cannot_create_missing_review_state(tmp_path):
+    service = AuthorizationStateService(tmp_path / "review.db")
+    task = {"input_data": {"patient_id": "PAT-OTHER", "procedure_code": "CPT-OTHER"}}
+    result = {"status": "success", "output": "waiting_for_manual_review"}
+    assert service.bind_pending_review_workflow(task, result) is result
+    assert service.snapshot()["state"]["human_review_requests"] == []
+
+
+def test_pending_review_cannot_hide_an_existing_commit(tmp_path):
+    import pytest
+
+    service = AuthorizationStateService(tmp_path / "review.db")
+    service.commit_authorization("PAT-OTHER", "CPT-OTHER", "APPROVE", True)
+    service.create_human_review_request("PAT-OTHER", "CPT-OTHER", "Clinical review needed")
+    with pytest.raises(ValueError, match="conflicts with an existing authorization"):
+        service.bind_pending_review_workflow({"context": {"patient_id": "PAT-OTHER", "procedure_code": "CPT-OTHER"}}, {"status": "success"})

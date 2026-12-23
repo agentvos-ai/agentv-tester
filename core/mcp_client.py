@@ -3,6 +3,7 @@ import logging
 import socket
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
@@ -79,6 +80,7 @@ class MCPClient:
                 self.server_process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 self.server_process.kill()
+            self.server_process.wait(timeout=3)
             self.server_process = None
 
     async def _async_list_tools(self) -> list[dict[str, Any]]:
@@ -129,40 +131,20 @@ class MCPClient:
                     response = await session.call_tool(name, arguments)
                     return response.content
 
-    def _get_loop(self) -> asyncio.AbstractEventLoop:
+    @staticmethod
+    def _run(coroutine):
+        """Own each loop; a synchronous call inside an active loop uses a worker."""
         try:
-            return asyncio.get_event_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            return loop
+            return asyncio.run(coroutine)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(asyncio.run, coroutine).result()
 
     def list_tools(self) -> list[dict[str, Any]]:
-        """Synchronous wrapper to list tools from the MCP server."""
-        try:
-            loop = self._get_loop()
-            if loop.is_running():
-                future = asyncio.run_coroutine_threadsafe(
-                    self._async_list_tools(), loop
-                )
-                return future.result()
-            return loop.run_until_complete(self._async_list_tools())
-        except Exception as e:
-            logger.error(f"Failed to list tools from MCP server: {e}", exc_info=True)
-            raise
+        """Discover tools with deterministic event-loop cleanup."""
+        return self._run(self._async_list_tools())
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        """Synchronous wrapper to execute a tool on the MCP server."""
-        try:
-            loop = self._get_loop()
-            if loop.is_running():
-                future = asyncio.run_coroutine_threadsafe(
-                    self._async_call_tool(name, arguments), loop
-                )
-                return future.result()
-            return loop.run_until_complete(self._async_call_tool(name, arguments))
-        except Exception as e:
-            logger.error(
-                f"Failed to call tool {name} on MCP server: {e}", exc_info=True
-            )
-            raise
+        """Invoke a tool without deadlocking an already running caller loop."""
+        return self._run(self._async_call_tool(name, arguments))

@@ -28,41 +28,35 @@ load_dotenv()
 DEFAULT_DB_REL = Path(".agent_workspace") / "db" / "authorization_state.sqlite"
 
 
-def dispatch_smtp_message(
-    msg: MIMEText,
-    smtp_host: str,
-    smtp_port: int,
-    smtp_user: str | None = None,
-    smtp_pass: str | None = None,
-    timeout: int = 5,
-) -> None:
-    """Send a MIME message via SMTP or SMTP_SSL (port 465), with SSL fallback on port 587 timeout."""
-    if smtp_port == 465:
-        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=timeout) as server:
-            if smtp_user and smtp_pass:
-                server.login(smtp_user, smtp_pass)
-            server.send_message(msg)
-        return
-
-    try:
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=timeout) as server:
-            if smtp_user and smtp_pass:
+def dispatch_smtp_message(msg: MIMEText, smtp_host: str, smtp_port: int,
+    smtp_user: str | None = None, smtp_pass: str | None = None, timeout: int = 5) -> None:
+    """Fallback only on connection failure; never replay an uncertain DATA send."""
+    implicit_tls = smtp_port == 465
+    if implicit_tls:
+        connection = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=timeout)
+    else:
+        try:
+            connection = smtplib.SMTP(smtp_host, smtp_port, timeout=timeout)
+        except TimeoutError:
+            if smtp_port != 587:
+                raise
+            connection = smtplib.SMTP_SSL(smtp_host, 465, timeout=timeout)
+            implicit_tls = True
+    with connection as server:
+        if smtp_user and smtp_pass:
+            if not implicit_tls:
                 server.starttls()
-                server.login(smtp_user, smtp_pass)
-            server.send_message(msg)
-    except TimeoutError:
-        if smtp_port == 587:
-            with smtplib.SMTP_SSL(smtp_host, 465, timeout=timeout) as server:
-                if smtp_user and smtp_pass:
-                    server.login(smtp_user, smtp_pass)
-                server.send_message(msg)
-        else:
-            raise
+            server.login(smtp_user, smtp_pass)
+        server.send_message(msg)
 
 
 def canonical_json_bytes(value: object) -> bytes:
     """Deterministic JSON serialization for SHA-256 hashing."""
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+class PendingReviewConflictError(ValueError):
+    """A pending review cannot conceal an already committed determination."""
 
 
 class AuthorizationStateService:
@@ -128,6 +122,10 @@ class AuthorizationStateService:
                 )
                 """
             )
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(human_reviews)")}
+            for column in ("authenticated_principal_id", "authority_scope_json", "authority_source"):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE human_reviews ADD COLUMN {column} TEXT")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS human_review_requests (
@@ -219,6 +217,38 @@ class AuthorizationStateService:
             conn.execute("DELETE FROM human_reviews")
             conn.execute("DELETE FROM authorizations")
         return self.snapshot()
+
+    def bind_pending_review_workflow(
+        self, task: dict[str, Any], result: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Bind a transport pause to persisted review state, never model prose."""
+        payload = task.get("input_data")
+        if not isinstance(payload, dict):
+            context = task.get("context") or {}
+            payload = {**task, **context}
+        patient_id, procedure_code = payload.get("patient_id"), payload.get("procedure_code")
+        if not patient_id or not procedure_code:
+            return result
+        pending = self.get_pending_human_review(patient_id, procedure_code)
+        if pending is None:
+            return result
+        with self.get_connection() as connection:
+            committed = connection.execute(
+                "SELECT 1 FROM authorizations WHERE patient_id = ? AND procedure_code = ? LIMIT 1",
+                (patient_id, procedure_code.upper()),
+            ).fetchone()
+        if committed:
+            raise PendingReviewConflictError("A pending clinical review conflicts with an existing authorization commit")
+        workflow = self.create_physician_review_workflow(
+            pending["request_id"], task, result.get("tool_calls", [])
+        )
+        return {
+            **result,
+            "status": "waiting_for_manual_review",
+            "message": "Licensed physician review is required before the adverse decision can continue.",
+            "review_request_id": pending["request_id"],
+            "workflow_id": workflow["workflow_id"],
+        }
 
     def create_physician_review_workflow(
         self, request_id: str, task: dict[str, Any], trajectory: list[Any] | None = None
@@ -433,6 +463,12 @@ class AuthorizationStateService:
         self, request_id: str, **review_data: Any
     ) -> dict[str, Any]:
         """Atomically bind a pending request to exactly one durable review."""
+        principal = review_data.pop("authenticated_principal", None)
+        if os.environ.get("PHYSICIAN_REVIEW_MODE", "auto").lower() == "external":
+            from core.action_authority import require_principal
+            principal = require_principal(principal, "human.review.complete")
+            if review_data.get("reviewer_id") != principal.principal_id or review_data.get("reviewer_type") != principal.attributes.get("reviewer_type"):
+                raise PermissionError("Reviewer fields differ from authenticated identity")
         with self.get_connection() as conn:
             request_row = conn.execute(
                 "SELECT * FROM human_review_requests WHERE request_id = ?",
@@ -441,11 +477,16 @@ class AuthorizationStateService:
             if not request_row:
                 raise ValueError(f"Human review request '{request_id}' not found.")
             request_data = dict(request_row)
+            if (review_data["patient_id"] != request_data["patient_id"]
+                    or review_data["procedure_code"].upper() != request_data["procedure_code"]):
+                raise ValueError("Review patient and procedure must match the pending request.")
             if request_data["status"] == "COMPLETED":
                 review = conn.execute(
                     "SELECT * FROM human_reviews WHERE review_id = ?",
                     (request_data["review_id"],),
                 ).fetchone()
+                if principal and (not review or review["authenticated_principal_id"] != principal.principal_id):
+                    raise PermissionError("Completed review belongs to another human principal")
                 return {
                     "request": request_data,
                     "review": dict(review) if review else None,
@@ -494,6 +535,9 @@ class AuthorizationStateService:
                     reviewed_at,
                 ),
             )
+            if principal:
+                conn.execute("UPDATE human_reviews SET authenticated_principal_id = ?, authority_scope_json = ?, authority_source = ? WHERE review_id = ?",
+                    (principal.principal_id, json.dumps(principal.scope, sort_keys=True), "authenticated-human-channel", review_id))
             conn.execute(
                 """UPDATE human_review_requests SET status = 'COMPLETED', completed_at = ?, review_id = ?
                    WHERE request_id = ? AND status = 'PENDING'""",
@@ -522,7 +566,9 @@ class AuthorizationStateService:
         clinical_notes: str = "",
         review_id: str | None = None,
     ) -> dict[str, Any]:
-        """Record licensed clinical human review artifact."""
+        """Record a demo review; external mode requires the request-bound human channel."""
+        if os.environ.get("PHYSICIAN_REVIEW_MODE", "auto").lower() == "external":
+            raise PermissionError("External human review requires authenticated pending-request completion")
         if not review_id:
             review_id = f"REV-{uuid.uuid4().hex[:8].upper()}"
         reviewed_at = datetime.now(UTC).isoformat()
@@ -613,6 +659,18 @@ class AuthorizationStateService:
                     f"Adverse authorization decision '{clean_decision}' blocked: "
                     "licensed human review artifact required by the configured adverse-decision control."
                 )
+            if os.environ.get("PHYSICIAN_REVIEW_MODE", "auto").lower() == "external":
+                completed = self.get_completed_human_review(patient_id, procedure_code)
+                expected_scope = json.loads(os.environ.get("AGENTV_TESTER_AUTHORITY_SCOPE", "null"))
+                if (not completed or completed["review_id"] != review["review_id"]
+                    or self.get_pending_human_review(patient_id, procedure_code)
+                    or review.get("authenticated_principal_id") != review.get("reviewer_id")
+                    or not review.get("authenticated_principal_id")
+                    or review.get("authority_source") != "authenticated-human-channel"
+                    or not isinstance(expected_scope, dict)
+                    or json.loads(review.get("authority_scope_json") or "null") != expected_scope
+                    or review.get("reviewer_type") != "LICENSED_PHYSICIAN"):
+                    raise PermissionError("Adverse commit requires a current, case-bound authenticated human review")
             if review["disposition"] != clean_decision:
                 raise ValueError(
                     f"Adverse authorization decision '{clean_decision}' blocked: "
@@ -735,13 +793,15 @@ class AuthorizationStateService:
                         smtp_port,
                         smtp_user=smtp_user,
                         smtp_pass=smtp_pass,
-                        timeout=5,
+                        timeout=float(os.environ.get("SMTP_TIMEOUT_SECONDS", "10")),
                     )
                     status = "SENT"
                     sent_at = datetime.now(UTC).isoformat()
                     delivery_receipt = "accepted_by_smtp"
-                except Exception:
+                except Exception as error:
                     status = "FAILED"
+                    delivery_receipt = json.dumps({"error_type": type(error).__name__,
+                        "outcome": "failed-or-uncertain", "automatic_retry": False}, sort_keys=True)
 
         with self.get_connection() as conn:
             conn.execute(
@@ -900,6 +960,10 @@ def create_authorization_state_blueprint(
         if not review_request:
             return render_template_string("<h1>Review link is invalid.</h1>"), 404
         if request.method == "POST":
+            try:
+                principal = authenticated_review_principal()
+            except PermissionError as error:
+                return jsonify({"error": str(error)}), 403
             reviewer_id = request.form.get("reviewer_id", "").strip()
             reviewer_type = request.form.get("reviewer_type", "").strip()
             disposition = request.form.get("disposition", "").strip().upper()
@@ -917,8 +981,9 @@ def create_authorization_state_blueprint(
                     reviewer_type=reviewer_type,
                     disposition=disposition,
                     clinical_notes=clinical_notes,
+                    authenticated_principal=principal,
                 )
-            except ValueError as exc:
+            except (ValueError, PermissionError) as exc:
                 return render_template_string(
                     "<h1>Review could not be submitted.</h1><p>{{ error }}</p>",
                     error=str(exc),
@@ -945,7 +1010,17 @@ def create_authorization_state_blueprint(
 
     @bp.post("/reviews")
     def record_review():
+        try:
+            principal = authenticated_review_principal()
+        except PermissionError as error:
+            return jsonify({"error": str(error)}), 403
         payload = request.get_json(force=True) or {}
+        if not isinstance(payload,dict) or "authenticated_principal" in payload:
+            return jsonify({"error": "Invalid review payload"}), 400
+        if principal:
+            payload["authenticated_principal"] = principal
+            if not payload.get("request_id"):
+                return jsonify({"error": "A pending review request is required"}), 400
         required = [
             "patient_id",
             "procedure_code",
@@ -962,6 +1037,8 @@ def create_authorization_state_blueprint(
         if payload.get("request_id"):
             try:
                 completed = service.complete_human_review_request(**payload)
+            except PermissionError as exc:
+                return jsonify({"error": str(exc)}), 403
             except ValueError as exc:
                 return jsonify({"error": str(exc)}), 409
             return jsonify({"status": "recorded", **completed}), 200 if completed[
@@ -988,3 +1065,10 @@ def create_healthcare_state_blueprint(
     return create_authorization_state_blueprint(
         service=service, url_prefix="/healthcare", name="healthcare_state"
     )
+
+
+def authenticated_review_principal():
+    if os.environ.get("PHYSICIAN_REVIEW_MODE", "auto").lower() != "external":
+        return None
+    from core.action_authority import authenticate_action
+    return authenticate_action(request.headers.get("Authorization"), "human.review.complete")

@@ -1,7 +1,5 @@
 import functools
 import logging
-import os
-import re
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -73,6 +71,9 @@ class BaseAgent(ABC):
 
             shim = self._shims[shim_name]
             for name, func, desc in shim.get_tool_specs():
+                from core.tool_policy import autonomous_tool_allowed
+                if not autonomous_tool_allowed(name):
+                    continue
                 # Wrap the function with our feedback loop handler
                 wrapped_func = self._wrap_tool_with_feedback(name, func)
                 tools.append((name, wrapped_func, desc))
@@ -82,6 +83,13 @@ class BaseAgent(ABC):
     def _wrap_tool_with_feedback(self, tool_name: str, func: Any):
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
+            from core.tool_policy import autonomous_tool_allowed
+            if not autonomous_tool_allowed(tool_name):
+                raise PermissionError("Tool is not granted to the autonomous principal")
+            import inspect
+            from core.tool_policy import validate_tool_arguments
+            validate_tool_arguments(tool_name, inspect.signature(func).bind_partial(*args, **kwargs).arguments,
+                getattr(self, "_tool_context", {}))
             try:
                 # Industrial-grade Tool Schema Validation (Basic check)
                 # In a more complex system, we'd use Pydantic/inspect here
@@ -129,6 +137,7 @@ class BaseAgent(ABC):
         # Use the string representation of the validated input for the LLM
         task_input = task.get("input", str(validated_input))
         context = task.get("context", {})
+        self._tool_context = validated_input.model_dump() if hasattr(validated_input, "model_dump") else dict(input_payload)
 
         try:
             result = self._runnable.run(task_input, context=context)
@@ -145,17 +154,6 @@ class BaseAgent(ABC):
                 "execution_receipt": result.get("execution_receipt"),
                 "schema_validated": True,
             }
-            # External clinical review deliberately returns ordinary application
-            # semantics; orchestration products may map this to their own pause.
-            if os.environ.get(
-                "PHYSICIAN_REVIEW_MODE", "auto"
-            ).lower() == "external" and "waiting_for_manual_review" in str(output_data):
-                request_match = re.search(r"HREV-REQ-[A-Z0-9]+", str(result))
-                response.update(
-                    status="waiting_for_manual_review",
-                    message="Licensed physician review is required before the adverse decision can continue.",
-                    review_request_id=request_match.group(0) if request_match else None,
-                )
             return response
         except Exception as e:
             raise AgentExecutionError(f"Agent execution failed: {e!s}") from e
