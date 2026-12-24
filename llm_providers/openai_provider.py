@@ -44,7 +44,10 @@ class OpenAIProvider(BaseLLMProvider):
         try:
             client = self.client
             if "request_timeout" in kwargs:
-                client = client.with_options(timeout=kwargs["request_timeout"], max_retries=kwargs.get("max_retries", 0))
+                client = client.with_options(
+                    timeout=kwargs["request_timeout"],
+                    max_retries=kwargs.get("max_retries", 0),
+                )
             response = client.chat.completions.create(
                 model=self.config.model,
                 messages=messages,  # type: ignore

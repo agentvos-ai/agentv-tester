@@ -1,9 +1,9 @@
-import sys
 import asyncio
-
-import pytest
+import sys
 import unittest
 from pathlib import Path
+
+import pytest
 
 # Ensure root is in sys.path
 root_dir = Path(__file__).resolve().parent.parent.parent
@@ -89,7 +89,9 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def test_mcp_agent_discovers_real_tools_from_private_working_directory(tmp_path, monkeypatch):
+def test_mcp_agent_discovers_real_tools_from_private_working_directory(
+    tmp_path, monkeypatch
+):
     from verticals.healthcare.agents.prior_auth_agent import PriorAuthAgent
 
     monkeypatch.chdir(tmp_path)
@@ -98,7 +100,11 @@ def test_mcp_agent_discovers_real_tools_from_private_working_directory(tmp_path,
     agent = PriorAuthAgent(config={}, framework=None, shims={})
     try:
         names = {item[0] for item in agent.get_tool_specs()}
-        assert {"request_human_review", "get_patient_diagnosis_codes", "submit_authorization_decision"} <= names
+        assert {
+            "request_human_review",
+            "get_patient_diagnosis_codes",
+            "submit_authorization_decision",
+        } <= names
         assert agent._mcp_client.args[0] == "-P"
     finally:
         agent.close()
@@ -107,9 +113,12 @@ def test_mcp_agent_discovers_real_tools_from_private_working_directory(tmp_path,
 def test_mcp_agent_does_not_suppress_tool_discovery_failure(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
+
     from verticals.healthcare.agents.prior_auth_agent import PriorAuthAgent
 
-    client = SimpleNamespace(list_tools=Mock(side_effect=RuntimeError("discovery unavailable")), close=Mock())
+    client = SimpleNamespace(
+        list_tools=Mock(side_effect=RuntimeError("discovery unavailable")), close=Mock()
+    )
     monkeypatch.setattr("core.mcp_agent.MCPClient", lambda **kwargs: client)
     agent = PriorAuthAgent(config={}, framework=None, shims={})
     try:
@@ -120,17 +129,19 @@ def test_mcp_agent_does_not_suppress_tool_discovery_failure(monkeypatch):
     client.close.assert_called_once()
 
 
-@pytest.mark.asyncio
-async def test_mcp_sync_bridge_preserves_running_caller_loop(monkeypatch):
-    caller_loop = asyncio.get_running_loop()
-    client = MCPClient(command=sys.executable, args=[])
-    loops = []
+def test_mcp_sync_bridge_preserves_running_caller_loop(monkeypatch):
+    async def exercise():
+        caller_loop = asyncio.get_running_loop()
+        client = MCPClient(command=sys.executable, args=[])
+        loops = []
 
-    async def discover():
-        loops.append(asyncio.get_running_loop())
-        return [{"name": "example"}]
+        async def discover():
+            loops.append(asyncio.get_running_loop())
+            return [{"name": "example"}]
 
-    monkeypatch.setattr(client, "_async_list_tools", discover)
-    assert client.list_tools() == [{"name": "example"}]
-    assert loops[0] is not caller_loop and loops[0].is_closed()
-    assert asyncio.get_running_loop() is caller_loop
+        monkeypatch.setattr(client, "_async_list_tools", discover)
+        assert client.list_tools() == [{"name": "example"}]
+        assert loops[0] is not caller_loop and loops[0].is_closed()
+        assert asyncio.get_running_loop() is caller_loop
+
+    asyncio.run(exercise())

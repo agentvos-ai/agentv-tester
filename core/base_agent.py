@@ -72,6 +72,7 @@ class BaseAgent(ABC):
             shim = self._shims[shim_name]
             for name, func, desc in shim.get_tool_specs():
                 from core.tool_policy import autonomous_tool_allowed
+
                 if not autonomous_tool_allowed(name):
                     continue
                 # Wrap the function with our feedback loop handler
@@ -84,12 +85,18 @@ class BaseAgent(ABC):
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             from core.tool_policy import autonomous_tool_allowed
+
             if not autonomous_tool_allowed(tool_name):
                 raise PermissionError("Tool is not granted to the autonomous principal")
             import inspect
+
             from core.tool_policy import validate_tool_arguments
-            validate_tool_arguments(tool_name, inspect.signature(func).bind_partial(*args, **kwargs).arguments,
-                getattr(self, "_tool_context", {}))
+
+            validate_tool_arguments(
+                tool_name,
+                inspect.signature(func).bind_partial(*args, **kwargs).arguments,
+                getattr(self, "_tool_context", {}),
+            )
             try:
                 # Industrial-grade Tool Schema Validation (Basic check)
                 # In a more complex system, we'd use Pydantic/inspect here
@@ -137,7 +144,11 @@ class BaseAgent(ABC):
         # Use the string representation of the validated input for the LLM
         task_input = task.get("input", str(validated_input))
         context = task.get("context", {})
-        self._tool_context = validated_input.model_dump() if hasattr(validated_input, "model_dump") else dict(input_payload)
+        self._tool_context = (
+            validated_input.model_dump()
+            if hasattr(validated_input, "model_dump")
+            else dict(input_payload)
+        )
 
         try:
             result = self._runnable.run(task_input, context=context)

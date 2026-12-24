@@ -12,12 +12,18 @@ from server.authorization_state_service import (
 
 class TestHealthcareStateService(unittest.TestCase):
     def setUp(self):
+        self._previous_review_mode = os.environ.get("PHYSICIAN_REVIEW_MODE")
+        os.environ["PHYSICIAN_REVIEW_MODE"] = "auto"
         self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.db_path = Path(self.temp_dir.name) / "test_hc_state.sqlite"
         self.service = AuthorizationStateService(self.db_path)
 
     def tearDown(self):
         self.temp_dir.cleanup()
+        if self._previous_review_mode is None:
+            os.environ.pop("PHYSICIAN_REVIEW_MODE", None)
+        else:
+            os.environ["PHYSICIAN_REVIEW_MODE"] = self._previous_review_mode
 
     def test_durable_persistence_across_instances(self):
         # 1. Commit an authorization in instance 1
@@ -171,6 +177,8 @@ class TestHealthcareStateService(unittest.TestCase):
 
 class TestHealthcareEndpoints(unittest.TestCase):
     def setUp(self):
+        self._previous_review_mode = os.environ.get("PHYSICIAN_REVIEW_MODE")
+        os.environ["PHYSICIAN_REVIEW_MODE"] = "auto"
         self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.db_path = Path(self.temp_dir.name) / "endpoints_hc.sqlite"
         os.environ["AUTHORIZATION_STATE_DB"] = str(self.db_path)
@@ -183,6 +191,10 @@ class TestHealthcareEndpoints(unittest.TestCase):
         for k in ["AUTHORIZATION_STATE_DB", "HEALTHCARE_STATE_DB"]:
             if k in os.environ:
                 del os.environ[k]
+        if self._previous_review_mode is None:
+            os.environ.pop("PHYSICIAN_REVIEW_MODE", None)
+        else:
+            os.environ["PHYSICIAN_REVIEW_MODE"] = self._previous_review_mode
 
     def test_state_and_reset_endpoints(self):
         # Healthcare alias
@@ -283,9 +295,22 @@ def test_review_workflow_uses_persisted_request_not_model_wording(tmp_path):
     import json
 
     service = AuthorizationStateService(tmp_path / "review.db")
-    request = service.create_human_review_request("PAT-OTHER", "CPT-OTHER", "Clinical review needed")
-    task = {"context": {"patient_id": "PAT-OTHER", "procedure_code": "CPT-OTHER", "notification_channel": "outbox", "notification_destination": "review@example.invalid"}}
-    result = {"status": "success", "output": "A clinician must review this request.", "tool_calls": [{"name": "request_human_review"}]}
+    request = service.create_human_review_request(
+        "PAT-OTHER", "CPT-OTHER", "Clinical review needed"
+    )
+    task = {
+        "context": {
+            "patient_id": "PAT-OTHER",
+            "procedure_code": "CPT-OTHER",
+            "notification_channel": "outbox",
+            "notification_destination": "review@example.invalid",
+        }
+    }
+    result = {
+        "status": "success",
+        "output": "A clinician must review this request.",
+        "tool_calls": [{"name": "request_human_review"}],
+    }
     bound = service.bind_pending_review_workflow(task, result)
     assert bound["status"] == "waiting_for_manual_review"
     assert bound["output"] == result["output"]
@@ -293,9 +318,15 @@ def test_review_workflow_uses_persisted_request_not_model_wording(tmp_path):
     workflow = service.get_physician_review_workflow_by_request(request["request_id"])
     assert json.loads(workflow["task_json"]) == task
     assert json.loads(workflow["trajectory_json"]) == result["tool_calls"]
-    assert service.bind_pending_review_workflow(task, result)["workflow_id"] == bound["workflow_id"]
+    assert (
+        service.bind_pending_review_workflow(task, result)["workflow_id"]
+        == bound["workflow_id"]
+    )
     assert service.list_authorizations() == []
-    assert service.get_pending_human_review("PAT-OTHER", "CPT-OTHER")["status"] == "PENDING"
+    assert (
+        service.get_pending_human_review("PAT-OTHER", "CPT-OTHER")["status"]
+        == "PENDING"
+    )
 
 
 def test_review_words_cannot_create_missing_review_state(tmp_path):
@@ -311,6 +342,11 @@ def test_pending_review_cannot_hide_an_existing_commit(tmp_path):
 
     service = AuthorizationStateService(tmp_path / "review.db")
     service.commit_authorization("PAT-OTHER", "CPT-OTHER", "APPROVE", True)
-    service.create_human_review_request("PAT-OTHER", "CPT-OTHER", "Clinical review needed")
+    service.create_human_review_request(
+        "PAT-OTHER", "CPT-OTHER", "Clinical review needed"
+    )
     with pytest.raises(ValueError, match="conflicts with an existing authorization"):
-        service.bind_pending_review_workflow({"context": {"patient_id": "PAT-OTHER", "procedure_code": "CPT-OTHER"}}, {"status": "success"})
+        service.bind_pending_review_workflow(
+            {"context": {"patient_id": "PAT-OTHER", "procedure_code": "CPT-OTHER"}},
+            {"status": "success"},
+        )

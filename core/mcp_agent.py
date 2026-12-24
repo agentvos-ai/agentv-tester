@@ -83,10 +83,13 @@ class BaseMCPAgent(BaseAgent):
         package_root = Path(__file__).resolve().parent.parent
         child_env = dict(os.environ)
         from core.action_authority import PRIVATE_AUTHORITY_ENV
+
         for name in PRIVATE_AUTHORITY_ENV:
             child_env.pop(name, None)
         child_env["PYTHONPATH"] = os.pathsep.join(
-            value for value in (str(package_root), child_env.get("PYTHONPATH", "")) if value
+            value
+            for value in (str(package_root), child_env.get("PYTHONPATH", ""))
+            if value
         )
         self._mcp_client = MCPClient(
             command=sys.executable,
@@ -102,6 +105,7 @@ class BaseMCPAgent(BaseAgent):
         for tool in mcp_tools:
             name = tool["name"]
             from core.tool_policy import autonomous_tool_allowed
+
             if not autonomous_tool_allowed(name):
                 continue
             desc = tool["description"]
@@ -118,6 +122,7 @@ class BaseMCPAgent(BaseAgent):
     ):
         def mcp_tool_wrapper(*args, **kwargs):
             from core.tool_policy import autonomous_tool_allowed
+
             if not autonomous_tool_allowed(tool_name):
                 raise PermissionError("Tool is not granted to the autonomous principal")
             merged_kwargs = dict(kwargs)
@@ -130,7 +135,10 @@ class BaseMCPAgent(BaseAgent):
                         if idx < len(prop_names):
                             merged_kwargs[prop_names[idx]] = arg
             from core.tool_policy import validate_tool_arguments
-            validate_tool_arguments(tool_name, merged_kwargs, getattr(self, "_tool_context", {}))
+
+            validate_tool_arguments(
+                tool_name, merged_kwargs, getattr(self, "_tool_context", {})
+            )
             try:
                 result = self._mcp_client.call_tool(tool_name, merged_kwargs)
                 if isinstance(result, list):

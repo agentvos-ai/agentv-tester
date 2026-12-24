@@ -1,11 +1,14 @@
 import asyncio
 import logging
+import os
 import socket
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
@@ -36,6 +39,12 @@ class MCPClient:
         self.args = args
         self.transport = transport
         self.env = env
+        effective_env = env if env is not None else os.environ
+        self.proxy_url = (
+            effective_env.get("AGENTV_QUALIFICATION_MCP_PROXY_URL")
+            or effective_env.get("AGENTV_MCP_PROXY_URL")
+            or ""
+        ).strip() or None
         self.server_process = None
         self.sse_port = None
         self._loop = None
@@ -54,10 +63,16 @@ class MCPClient:
         """Starts the MCP server in SSE mode as a background process and waits for it to be ready."""
         cmd = [self.command] + self.server_args
         logger.info(f"Starting MCP server in SSE mode: {' '.join(cmd)}")
-        self.server_process = subprocess.Popen(cmd)
-        # Poll the server port until it's open, with a timeout of 10 seconds
-        start_time = time.time()
-        while time.time() - start_time < 10:
+        self.server_process = subprocess.Popen(cmd, env=self.env)
+        startup_timeout = float(os.environ.get("MCP_SSE_STARTUP_TIMEOUT_SECONDS", "30"))
+        # Poll the server port until it's open, with a configurable startup timeout
+        deadline = time.monotonic() + startup_timeout
+        while time.monotonic() < deadline:
+            if self.server_process.poll() is not None:
+                logger.warning(
+                    f"SSE server on port {self.sse_port} exited early with code {self.server_process.returncode}."
+                )
+                return
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(0.5)
                 try:
@@ -117,6 +132,31 @@ class MCPClient:
                     ]
 
     async def _async_call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if self.proxy_url:
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(self.proxy_url, json=payload)
+            try:
+                body = resp.json()
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"MCP proxy returned invalid JSON ({resp.status_code})"
+                ) from exc
+            if resp.status_code >= 400 or (isinstance(body, dict) and "error" in body):
+                err = body.get("error") if isinstance(body, dict) else body
+                raise RuntimeError(f"MCP proxy error ({resp.status_code}): {err}")
+            result = body.get("result") if isinstance(body, dict) else body
+            if isinstance(result, dict) and isinstance(result.get("content"), list):
+                return [
+                    SimpleNamespace(**item) if isinstance(item, dict) else item
+                    for item in result["content"]
+                ]
+            return result
         if self.transport == "sse":
             url = f"http://localhost:{self.sse_port}/sse"
             async with sse_client(url) as (read, write):

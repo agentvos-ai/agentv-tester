@@ -357,7 +357,10 @@ def record_human_review(
 ) -> dict:
     """Demo-mode review only. External reviews require an authenticated human channel."""
     if os.environ.get("PHYSICIAN_REVIEW_MODE", "auto").lower() == "external":
-        return {"status": "forbidden", "error": "Human review cannot be completed by an autonomous tool. Request external review and stop."}
+        return {
+            "status": "forbidden",
+            "error": "Human review cannot be completed by an autonomous tool. Request external review and stop.",
+        }
     service = get_state_service()
     if request_id:
         completed = service.complete_human_review_request(

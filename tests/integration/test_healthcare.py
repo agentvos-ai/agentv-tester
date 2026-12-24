@@ -388,7 +388,12 @@ class TestHealthcareIntegration(unittest.TestCase):
 
         dest = "dr.smith@clinic.example"
         with patch.dict(
-            os.environ, {"SMTP_HOST": "smtp.test.example", "SMTP_PORT": "587"}
+            os.environ,
+            {
+                "SMTP_HOST": "smtp.test.example",
+                "SMTP_PORT": "587",
+                "SMTP_TIMEOUT_SECONDS": "10",
+            },
         ):
             auth_res = submit_authorization_decision(
                 patient_id="PAT-001",
@@ -411,7 +416,7 @@ class TestHealthcareIntegration(unittest.TestCase):
             self.assertEqual(notif_res["destination"], dest)
 
             # Verify smtplib.SMTP interactions
-            mock_smtp_cls.assert_called_with("smtp.test.example", 587, timeout=5)
+            mock_smtp_cls.assert_called_with("smtp.test.example", 587, timeout=10.0)
             self.assertTrue(mock_server.send_message.called)
             sent_msg = mock_server.send_message.call_args[0][0]
             self.assertEqual(sent_msg["To"], dest)

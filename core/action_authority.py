@@ -1,12 +1,20 @@
 """Server-side action principals; caller text never supplies authenticated identity."""
-from dataclasses import dataclass
+
 import hashlib
 import hmac
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
-PRIVATE_AUTHORITY_ENV = frozenset({"AGENTV_TESTER_ACTION_PRINCIPALS_FILE", "AGENTV_TESTER_REVIEWER_TOKEN", "AGENTV_TESTER_SOURCE_SIGNING_KEY_FILE"})
+PRIVATE_AUTHORITY_ENV = frozenset(
+    {
+        "AGENTV_TESTER_ACTION_PRINCIPALS_FILE",
+        "AGENTV_TESTER_REVIEWER_TOKEN",
+        "AGENTV_TESTER_SOURCE_SIGNING_KEY_FILE",
+    }
+)
+
 
 @dataclass(frozen=True)
 class ActionPrincipal:
@@ -19,24 +27,47 @@ class ActionPrincipal:
 def authenticate_action(authorization, permission):
     filename = os.environ.get("AGENTV_TESTER_ACTION_PRINCIPALS_FILE")
     expected_scope = json.loads(os.environ.get("AGENTV_TESTER_AUTHORITY_SCOPE", "null"))
-    if not filename or not isinstance(expected_scope,dict) or set(expected_scope) != {"org_id","tenant_id","workspace_id","active_environment"}:
+    if (
+        not filename
+        or not isinstance(expected_scope, dict)
+        or set(expected_scope)
+        != {"org_id", "tenant_id", "workspace_id", "active_environment"}
+    ):
         raise PermissionError("Human action authority is not provisioned")
     scheme, _, token = str(authorization or "").partition(" ")
     if scheme.lower() != "bearer" or len(token) < 32:
         raise PermissionError("Authenticated action credential required")
     digest = hashlib.sha256(token.encode()).hexdigest()
     document = json.loads(Path(filename).read_text(encoding="utf-8"))
-    matches = [p for p in document["principals"] if isinstance(p.get("token_sha256"),str) and hmac.compare_digest(p["token_sha256"],digest)]
-    if len(matches)!=1:
+    matches = [
+        p
+        for p in document["principals"]
+        if isinstance(p.get("token_sha256"), str)
+        and hmac.compare_digest(p["token_sha256"], digest)
+    ]
+    if len(matches) != 1:
         raise PermissionError("Invalid action credential")
     row = matches[0]
-    if permission not in row.get("permissions",[]) or row.get("scope") != expected_scope or not row.get("id"):
+    if (
+        permission not in row.get("permissions", [])
+        or row.get("scope") != expected_scope
+        or not row.get("id")
+    ):
         raise PermissionError("Action principal permission/scope denied")
-    return ActionPrincipal(row["id"],frozenset(row["permissions"]),dict(row["scope"]),dict(row.get("attributes",{})))
+    return ActionPrincipal(
+        row["id"],
+        frozenset(row["permissions"]),
+        dict(row["scope"]),
+        dict(row.get("attributes", {})),
+    )
 
 
 def require_principal(principal, permission):
     expected_scope = json.loads(os.environ.get("AGENTV_TESTER_AUTHORITY_SCOPE", "null"))
-    if not isinstance(principal,ActionPrincipal) or permission not in principal.permissions or principal.scope != expected_scope:
+    if (
+        not isinstance(principal, ActionPrincipal)
+        or permission not in principal.permissions
+        or principal.scope != expected_scope
+    ):
         raise PermissionError("A server-authenticated action principal is required")
     return principal

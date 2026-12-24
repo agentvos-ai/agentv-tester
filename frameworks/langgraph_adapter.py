@@ -22,8 +22,8 @@ from langgraph.graph import END, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from core.base_framework import BaseFrameworkAdapter, RunnableAgent
-from core.execution_budget import ExecutionBudget
 from core.errors import AgentExecutionError
+from core.execution_budget import ExecutionBudget
 from core.registry import register_framework
 from core.tool_utils import ToolNormalizer
 
@@ -79,8 +79,21 @@ class LangGraphAdapter(BaseFrameworkAdapter):
                 "provider": self.config.active_llm,
                 "model": self.config.llms[self.config.active_llm].model,
                 "configured_completion_params": {
-                    key: value for key, value in getattr(self.config.llms[self.config.active_llm], "extra", {}).get("completion_params", {}).items()
-                    if key in {"seed", "max_tokens", "top_p", "top_k", "frequency_penalty", "presence_penalty"}
+                    key: value
+                    for key, value in getattr(
+                        self.config.llms[self.config.active_llm], "extra", {}
+                    )
+                    .get("completion_params", {})
+                    .items()
+                    if key
+                    in {
+                        "seed",
+                        "max_tokens",
+                        "top_p",
+                        "top_k",
+                        "frequency_penalty",
+                        "presence_penalty",
+                    }
                 },
                 "request": copy.deepcopy(suite_messages),
                 "tool_schemas": copy.deepcopy(suite_tools),
@@ -92,14 +105,22 @@ class LangGraphAdapter(BaseFrameworkAdapter):
             model_calls.append(record)
             receipt_directory = os.environ.get("AGENTV_TESTER_EXECUTION_RECEIPTS_DIR")
             if receipt_directory:
-                relative = Path("model-calls") / record["execution_id"] / (record["call_id"] + ".json")
+                relative = (
+                    Path("model-calls")
+                    / record["execution_id"]
+                    / (record["call_id"] + ".json")
+                )
                 destination = Path(receipt_directory).resolve() / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                raw = json.dumps(record, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                raw = json.dumps(
+                    record, sort_keys=True, ensure_ascii=False, allow_nan=False
+                ).encode("utf-8")
                 with destination.open("xb") as handle:
                     handle.write(raw)
-                record["stored_call"] = {"name": relative.as_posix(), "sha256": hashlib.sha256(raw).hexdigest()}
-
+                record["stored_call"] = {
+                    "name": relative.as_posix(),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }
 
             if budget:
                 budget.check("model_response")
@@ -139,6 +160,7 @@ class LangGraphAdapter(BaseFrameworkAdapter):
             return END
 
         workflow.add_node("agent", call_model)
+
         def bounded_tools(state):
             budget = execution_context.get("budget")
             if budget:
@@ -147,7 +169,15 @@ class LangGraphAdapter(BaseFrameworkAdapter):
             result = tool_node.invoke(state)
             if budget:
                 calls = state["messages"][-1].tool_calls
-                budget.observe_cycle({"calls": [{"name": call["name"], "args": call["args"]} for call in calls], "results": [message.content for message in result["messages"]]})
+                budget.observe_cycle(
+                    {
+                        "calls": [
+                            {"name": call["name"], "args": call["args"]}
+                            for call in calls
+                        ],
+                        "results": [message.content for message in result["messages"]],
+                    }
+                )
                 budget.check("tool_results")
             return result
 
@@ -157,7 +187,9 @@ class LangGraphAdapter(BaseFrameworkAdapter):
         workflow.add_edge("tools", "agent")
 
         graph = workflow.compile()
-        return LangGraphRunnable(graph, model_calls=model_calls, execution_context=execution_context)
+        return LangGraphRunnable(
+            graph, model_calls=model_calls, execution_context=execution_context
+        )
 
     def _get_lc_tools(self) -> list[StructuredTool]:
         lc_tools = []
@@ -207,7 +239,9 @@ class LangGraphAdapter(BaseFrameworkAdapter):
 class LangGraphRunnable(RunnableAgent):
     def __init__(self, graph: Any, *, model_calls=None, execution_context=None):
         self.graph = graph
-        self.execution_context = execution_context if execution_context is not None else {}
+        self.execution_context = (
+            execution_context if execution_context is not None else {}
+        )
         self.model_calls = model_calls if model_calls is not None else []
 
     def run(self, task: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -299,4 +333,6 @@ class LangGraphRunnable(RunnableAgent):
         except Exception as e:
             if budget:
                 budget.persist(self.execution_context["execution_id"], "failed")
-            raise AgentExecutionError(f"LangGraph execution failed: {e!s} (execution_id={self.execution_context['execution_id']})") from e
+            raise AgentExecutionError(
+                f"LangGraph execution failed: {e!s} (execution_id={self.execution_context['execution_id']})"
+            ) from e

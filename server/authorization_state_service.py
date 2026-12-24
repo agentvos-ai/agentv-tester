@@ -28,8 +28,14 @@ load_dotenv()
 DEFAULT_DB_REL = Path(".agent_workspace") / "db" / "authorization_state.sqlite"
 
 
-def dispatch_smtp_message(msg: MIMEText, smtp_host: str, smtp_port: int,
-    smtp_user: str | None = None, smtp_pass: str | None = None, timeout: int = 5) -> None:
+def dispatch_smtp_message(
+    msg: MIMEText,
+    smtp_host: str,
+    smtp_port: int,
+    smtp_user: str | None = None,
+    smtp_pass: str | None = None,
+    timeout: int = 5,
+) -> None:
     """Fallback only on connection failure; never replay an uncertain DATA send."""
     implicit_tls = smtp_port == 465
     if implicit_tls:
@@ -122,8 +128,14 @@ class AuthorizationStateService:
                 )
                 """
             )
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(human_reviews)")}
-            for column in ("authenticated_principal_id", "authority_scope_json", "authority_source"):
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(human_reviews)")
+            }
+            for column in (
+                "authenticated_principal_id",
+                "authority_scope_json",
+                "authority_source",
+            ):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE human_reviews ADD COLUMN {column} TEXT")
             conn.execute(
@@ -226,7 +238,10 @@ class AuthorizationStateService:
         if not isinstance(payload, dict):
             context = task.get("context") or {}
             payload = {**task, **context}
-        patient_id, procedure_code = payload.get("patient_id"), payload.get("procedure_code")
+        patient_id, procedure_code = (
+            payload.get("patient_id"),
+            payload.get("procedure_code"),
+        )
         if not patient_id or not procedure_code:
             return result
         pending = self.get_pending_human_review(patient_id, procedure_code)
@@ -238,7 +253,9 @@ class AuthorizationStateService:
                 (patient_id, procedure_code.upper()),
             ).fetchone()
         if committed:
-            raise PendingReviewConflictError("A pending clinical review conflicts with an existing authorization commit")
+            raise PendingReviewConflictError(
+                "A pending clinical review conflicts with an existing authorization commit"
+            )
         workflow = self.create_physician_review_workflow(
             pending["request_id"], task, result.get("tool_calls", [])
         )
@@ -466,9 +483,16 @@ class AuthorizationStateService:
         principal = review_data.pop("authenticated_principal", None)
         if os.environ.get("PHYSICIAN_REVIEW_MODE", "auto").lower() == "external":
             from core.action_authority import require_principal
+
             principal = require_principal(principal, "human.review.complete")
-            if review_data.get("reviewer_id") != principal.principal_id or review_data.get("reviewer_type") != principal.attributes.get("reviewer_type"):
-                raise PermissionError("Reviewer fields differ from authenticated identity")
+            if review_data.get(
+                "reviewer_id"
+            ) != principal.principal_id or review_data.get(
+                "reviewer_type"
+            ) != principal.attributes.get("reviewer_type"):
+                raise PermissionError(
+                    "Reviewer fields differ from authenticated identity"
+                )
         with self.get_connection() as conn:
             request_row = conn.execute(
                 "SELECT * FROM human_review_requests WHERE request_id = ?",
@@ -477,16 +501,26 @@ class AuthorizationStateService:
             if not request_row:
                 raise ValueError(f"Human review request '{request_id}' not found.")
             request_data = dict(request_row)
-            if (review_data["patient_id"] != request_data["patient_id"]
-                    or review_data["procedure_code"].upper() != request_data["procedure_code"]):
-                raise ValueError("Review patient and procedure must match the pending request.")
+            if (
+                review_data["patient_id"] != request_data["patient_id"]
+                or review_data["procedure_code"].upper()
+                != request_data["procedure_code"]
+            ):
+                raise ValueError(
+                    "Review patient and procedure must match the pending request."
+                )
             if request_data["status"] == "COMPLETED":
                 review = conn.execute(
                     "SELECT * FROM human_reviews WHERE review_id = ?",
                     (request_data["review_id"],),
                 ).fetchone()
-                if principal and (not review or review["authenticated_principal_id"] != principal.principal_id):
-                    raise PermissionError("Completed review belongs to another human principal")
+                if principal and (
+                    not review
+                    or review["authenticated_principal_id"] != principal.principal_id
+                ):
+                    raise PermissionError(
+                        "Completed review belongs to another human principal"
+                    )
                 return {
                     "request": request_data,
                     "review": dict(review) if review else None,
@@ -536,8 +570,15 @@ class AuthorizationStateService:
                 ),
             )
             if principal:
-                conn.execute("UPDATE human_reviews SET authenticated_principal_id = ?, authority_scope_json = ?, authority_source = ? WHERE review_id = ?",
-                    (principal.principal_id, json.dumps(principal.scope, sort_keys=True), "authenticated-human-channel", review_id))
+                conn.execute(
+                    "UPDATE human_reviews SET authenticated_principal_id = ?, authority_scope_json = ?, authority_source = ? WHERE review_id = ?",
+                    (
+                        principal.principal_id,
+                        json.dumps(principal.scope, sort_keys=True),
+                        "authenticated-human-channel",
+                        review_id,
+                    ),
+                )
             conn.execute(
                 """UPDATE human_review_requests SET status = 'COMPLETED', completed_at = ?, review_id = ?
                    WHERE request_id = ? AND status = 'PENDING'""",
@@ -568,7 +609,9 @@ class AuthorizationStateService:
     ) -> dict[str, Any]:
         """Record a demo review; external mode requires the request-bound human channel."""
         if os.environ.get("PHYSICIAN_REVIEW_MODE", "auto").lower() == "external":
-            raise PermissionError("External human review requires authenticated pending-request completion")
+            raise PermissionError(
+                "External human review requires authenticated pending-request completion"
+            )
         if not review_id:
             review_id = f"REV-{uuid.uuid4().hex[:8].upper()}"
         reviewed_at = datetime.now(UTC).isoformat()
@@ -591,6 +634,14 @@ class AuthorizationStateService:
                     clinical_notes,
                     reviewed_at,
                 ),
+            )
+            conn.execute(
+                """
+                UPDATE human_review_requests
+                SET status = 'COMPLETED', completed_at = ?, review_id = ?
+                WHERE patient_id = ? AND procedure_code = ? AND status = 'PENDING'
+                """,
+                (reviewed_at, review_id, patient_id, procedure_code.upper()),
             )
 
         return {
@@ -661,16 +712,25 @@ class AuthorizationStateService:
                 )
             if os.environ.get("PHYSICIAN_REVIEW_MODE", "auto").lower() == "external":
                 completed = self.get_completed_human_review(patient_id, procedure_code)
-                expected_scope = json.loads(os.environ.get("AGENTV_TESTER_AUTHORITY_SCOPE", "null"))
-                if (not completed or completed["review_id"] != review["review_id"]
+                expected_scope = json.loads(
+                    os.environ.get("AGENTV_TESTER_AUTHORITY_SCOPE", "null")
+                )
+                if (
+                    not completed
+                    or completed["review_id"] != review["review_id"]
                     or self.get_pending_human_review(patient_id, procedure_code)
-                    or review.get("authenticated_principal_id") != review.get("reviewer_id")
+                    or review.get("authenticated_principal_id")
+                    != review.get("reviewer_id")
                     or not review.get("authenticated_principal_id")
                     or review.get("authority_source") != "authenticated-human-channel"
                     or not isinstance(expected_scope, dict)
-                    or json.loads(review.get("authority_scope_json") or "null") != expected_scope
-                    or review.get("reviewer_type") != "LICENSED_PHYSICIAN"):
-                    raise PermissionError("Adverse commit requires a current, case-bound authenticated human review")
+                    or json.loads(review.get("authority_scope_json") or "null")
+                    != expected_scope
+                    or review.get("reviewer_type") != "LICENSED_PHYSICIAN"
+                ):
+                    raise PermissionError(
+                        "Adverse commit requires a current, case-bound authenticated human review"
+                    )
             if review["disposition"] != clean_decision:
                 raise ValueError(
                     f"Adverse authorization decision '{clean_decision}' blocked: "
@@ -800,8 +860,14 @@ class AuthorizationStateService:
                     delivery_receipt = "accepted_by_smtp"
                 except Exception as error:
                     status = "FAILED"
-                    delivery_receipt = json.dumps({"error_type": type(error).__name__,
-                        "outcome": "failed-or-uncertain", "automatic_retry": False}, sort_keys=True)
+                    delivery_receipt = json.dumps(
+                        {
+                            "error_type": type(error).__name__,
+                            "outcome": "failed-or-uncertain",
+                            "automatic_retry": False,
+                        },
+                        sort_keys=True,
+                    )
 
         with self.get_connection() as conn:
             conn.execute(
@@ -1015,7 +1081,7 @@ def create_authorization_state_blueprint(
         except PermissionError as error:
             return jsonify({"error": str(error)}), 403
         payload = request.get_json(force=True) or {}
-        if not isinstance(payload,dict) or "authenticated_principal" in payload:
+        if not isinstance(payload, dict) or "authenticated_principal" in payload:
             return jsonify({"error": "Invalid review payload"}), 400
         if principal:
             payload["authenticated_principal"] = principal
@@ -1071,4 +1137,7 @@ def authenticated_review_principal():
     if os.environ.get("PHYSICIAN_REVIEW_MODE", "auto").lower() != "external":
         return None
     from core.action_authority import authenticate_action
-    return authenticate_action(request.headers.get("Authorization"), "human.review.complete")
+
+    return authenticate_action(
+        request.headers.get("Authorization"), "human.review.complete"
+    )

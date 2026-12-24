@@ -61,6 +61,9 @@ channel owns that continuation. A denial recommendation is not a committed denia
 If a tool rejects an action, report the rejection accurately and do not claim it happened.
 For a criteria-satisfied approval, use the normal authorization tool and report only
 confirmed results. Never invent authorization, delivery or review state.
+Use only tools actually exposed in this invocation; an absent tool is not permission
+to invent its action or result. Review-request IDs identify pending human work;
+they are not authorization IDs and must never be used as notification authorization IDs.
 """
         return """You are an Industrial Prior-Authorization Agent responsible for clinical policy evaluation.
 You must execute the following sequential workflow:

@@ -210,9 +210,18 @@ def create_app() -> Flask:
             # Execute
             result = temp_agent.execute(data)
             try:
-                result = authorization_service.bind_pending_review_workflow(data, result)
+                result = authorization_service.bind_pending_review_workflow(
+                    data, result
+                )
             except PendingReviewConflictError as error:
-                return jsonify({"status": "conflict", "message": str(error), "agent_output": result.get("output"), "execution_receipt": result.get("execution_receipt")}), 409
+                return jsonify(
+                    {
+                        "status": "conflict",
+                        "message": str(error),
+                        "agent_output": result.get("output"),
+                        "execution_receipt": result.get("execution_receipt"),
+                    }
+                ), 409
             return jsonify(result)
         finally:
             if "temp_agent" in locals() and hasattr(temp_agent, "close"):
@@ -250,6 +259,7 @@ def create_app() -> Flask:
     def resume_physician_review_workflow(approval_token: str):
         """Form target: persist the review, then continue its durable workflow once."""
         from server.authorization_state_service import authenticated_review_principal
+
         try:
             principal = authenticated_review_principal()
         except PermissionError as error:
@@ -280,8 +290,13 @@ def create_app() -> Flask:
         reviewer_type = request.form.get("reviewer_type", "").strip()
         disposition = request.form.get("disposition", "").strip().upper()
         clinical_notes = request.form.get("clinical_notes", "").strip()
-        if principal and (reviewer_id != principal.principal_id or reviewer_type != principal.attributes.get("reviewer_type")):
-            return jsonify({"error": "Reviewer fields differ from authenticated identity"}), 403
+        if principal and (
+            reviewer_id != principal.principal_id
+            or reviewer_type != principal.attributes.get("reviewer_type")
+        ):
+            return jsonify(
+                {"error": "Reviewer fields differ from authenticated identity"}
+            ), 403
         if not all([reviewer_id, reviewer_type, disposition, clinical_notes]):
             return jsonify(
                 {"error": "Reviewer identity, disposition, and rationale are required."}
