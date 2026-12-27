@@ -126,8 +126,11 @@ def test_immutable_baseline_fixtures_and_isolated_working_copies(tmp_path, monke
     claims_baseline = claims_server.get_fixture_path().read_text(encoding="utf-8")
     auto_baseline = auto_ins_server.get_fixture_path().read_text(encoding="utf-8")
 
+    monkeypatch.setenv("FAULT_FIXTURES_DB", str(tmp_path / "faults.sqlite"))
     monkeypatch.setenv("CLAIMS_STATE_FILE", str(tmp_path / "claims_work.json"))
     monkeypatch.setenv("AUTO_CLAIMS_STATE_FILE", str(tmp_path / "auto_work.json"))
+    monkeypatch.setenv("CLAIMS_STATE_DB", str(tmp_path / "claims_work.sqlite"))
+    monkeypatch.setenv("INSURANCE_STATE_DB", str(tmp_path / "auto_work.sqlite"))
 
     claims_res = claims_server.submit_claim_adjudication("CLAIM-001", "APPROVE", 120.0)
     assert claims_res["status"] == "completed"

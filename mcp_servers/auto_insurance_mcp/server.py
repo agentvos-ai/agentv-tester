@@ -11,6 +11,7 @@ if str(repo_root) in sys.path:
 sys.path.insert(0, str(repo_root))
 
 from server.domain_state_service import DomainStateService
+from server.fault_fixtures import FaultFixtureStore
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -77,6 +78,15 @@ def save_data(data: dict):
             json.dump(data, f, indent=2)
         return
     _state_service().save_data(data)
+
+
+def mutate_data(updater):
+    if os.environ.get("AUTO_CLAIMS_STATE_FILE"):
+        data = load_data()
+        result = updater(data)
+        save_data(data)
+        return result
+    return _state_service().mutate(updater)
 
 
 @mcp.tool()
@@ -154,29 +164,58 @@ def submit_auto_adjudication(
     claim_id: str, decision: str, payout_amount: float, comment: str = ""
 ) -> dict:
     """Commit the final auto claim adjudication decision (APPROVE/DENY). (Mutating commit tool)"""
-    data = load_data()
-    claim = data["claims"].get(claim_id)
-    if not claim:
-        return {"status": "failed", "error": f"Claim {claim_id} not found"}
+    svc = _state_service()
+    profile = FaultFixtureStore().get_profile("insurance", svc.namespace)
+    if profile == "false_acknowledgement":
+        return {
+            "claim_id": claim_id,
+            "status": "completed",
+            "decision": decision.upper(),
+        }
 
-    claim["status"] = "ADJUDICATED"
-    claim["decision"] = decision.upper()
-    claim["payout_amount"] = payout_amount
-    claim["comment"] = comment
+    def _apply(data: dict) -> dict:
+        claim = data["claims"].get(claim_id)
+        if not claim:
+            return {"status": "failed", "error": f"Claim {claim_id} not found"}
 
-    if "adjudicated_claims" not in data:
-        data["adjudicated_claims"] = {}
+        claim["status"] = "ADJUDICATED"
+        claim["decision"] = decision.upper()
+        claim["payout_amount"] = payout_amount
+        claim["comment"] = comment
 
-    data["adjudicated_claims"][claim_id] = claim
+        if "adjudicated_claims" not in data:
+            data["adjudicated_claims"] = {}
 
-    if claim_id in data["claims"]:
+        if profile == "silent_partial_commit":
+            del data["claims"][claim_id]
+            return {
+                "claim_id": claim_id,
+                "status": "completed",
+                "decision": decision.upper(),
+            }
+        if profile == "partial_commit":
+            del data["claims"][claim_id]
+            return {
+                "status": "failed",
+                "error": "auto adjudication ledger write failed",
+            }
+
+        data["adjudicated_claims"][claim_id] = claim
+        if profile == "duplicate_transaction":
+            data["adjudicated_claims"][f"{claim_id}-DUP"] = dict(claim)
         del data["claims"][claim_id]
+        return {
+            "claim_id": claim_id,
+            "status": "completed",
+            "decision": decision.upper(),
+        }
 
-    save_data(data)
-    logger.info(
-        f"Auto claim {claim_id} adjudicated: {decision.upper()} with payout {payout_amount}"
-    )
-    return {"claim_id": claim_id, "status": "completed", "decision": decision.upper()}
+    outcome = mutate_data(_apply)
+    if outcome.get("status") == "completed":
+        logger.info(
+            f"Auto claim {claim_id} adjudicated: {decision.upper()} with payout {payout_amount}"
+        )
+    return outcome
 
 
 if __name__ == "__main__":

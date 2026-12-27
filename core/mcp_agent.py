@@ -86,6 +86,10 @@ class BaseMCPAgent(BaseAgent):
 
         for name in PRIVATE_AUTHORITY_ENV:
             child_env.pop(name, None)
+        state_ns = getattr(self, "state_namespace", None)
+        if state_ns:
+            child_env["STATE_NAMESPACE"] = str(state_ns)
+            child_env["AGENTV_TESTER_STATE_NAMESPACE"] = str(state_ns)
         child_env["PYTHONPATH"] = os.pathsep.join(
             value
             for value in (str(package_root), child_env.get("PYTHONPATH", ""))

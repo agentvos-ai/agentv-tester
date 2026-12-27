@@ -19,11 +19,12 @@ pip install -r requirements.txt
 ```
 
 ### 📂 Forensic Workspace
-The suite maintains all persistent state within the `.agent_workspace/` directory. This is critical for forensic auditability and state persistence across test runs.
+The suite maintains all persistent state within the `.agent_workspace/` directory while keeping committed baseline `fixtures/*.json` immutable. This is critical for forensic auditability, namespace isolation, and deterministic resets across test runs.
 
-- `.agent_workspace/db/`: Contains SQLite databases for all services (`authorization_state.sqlite`, Git, DB, CRM, IoT, etc.).
+- `.agent_workspace/db/`: Contains default SQLite databases (`authorization_state.sqlite`, `finance_state.sqlite`, `telecom_state.sqlite`, `claims_state.sqlite`, `insurance_state.sqlite`, `fault_fixtures.sqlite`, `acceptance_authorizations.sqlite`, plus Git/DB/CRM/IoT shims).
+- `.agent_workspace/db/namespaces/<ns>/`: Contains isolated per-namespace SQLite databases when `isolation_mode="isolated"` or an explicit `state_namespace` / `STATE_NAMESPACE` is supplied.
 - `.agent_workspace/git/`: Contains real Git repository checkouts for `GitShim`.
-- `.agent_workspace/vfs/`: Virtual File System root for `FilesystemShim`.
+- `.agent_workspace/vfs/`: Virtual File System root for `FilesystemShim` (enforcing strict workspace containment and symlink-escape rejection).
 
 ## 2. Server Operations
 
@@ -103,20 +104,16 @@ ruff check .
 ```
 
 ### Evaluation Neutrality Gate
-Ensures agents and tests maintain zero knowledge of proprietary evaluation products.
+Ensures agents and tests maintain zero knowledge of external evaluation products or verification verdicts.
 ```bash
-# Verifies clean isolation across verticals
+# Verifies clean isolation, hardening, and silent-divergence fixtures
 pytest tests/unit/
 ```
 
-### Determinism Check
-Verify that shims reset to identical states using the smoke test. Run from the root directory:
+### Compatibility Matrix & Determinism Check
+Verify that all supported verticals (`fintech`, `healthcare`, `telecom`, `construction`), frameworks (`langchain`, `langgraph`, `ag2`, `crewai`), and LLM providers (`openai`, `claude`, `gemini`, `grok`, `ollama`, `mock`, `fallback`) execute with authentic `execution_receipt.model_calls` provenance across 112 combinations:
 ```bash
-# Using pytest (recommended)
 pytest tests/smoke/test_all_combos.py
-
-# Using unittest
-python -m unittest tests/smoke/test_all_combos.py
 ```
 
 ## 4. Extensibility Guide
@@ -161,22 +158,48 @@ The server exposes standard OpenAPI 3.1 REST endpoints for automated test execut
 - **Payload**:
   ```json
   {
+    "run_id": "run-abc123",
     "task_id": "REQ-001",
+    "scenario_id": "prior_auth_happy",
     "agent": "prior_auth_agent",
+    "isolation_mode": "isolated",
+    "state_namespace": "run-ns-01",
     "input": "Check prior-authorization for patient PAT-001 / CPT-99213.",
     "context": {
       "patient_id": "PAT-001",
       "procedure_code": "CPT-99213",
       "decision": "APPROVE"
+    },
+    "config_overrides": {
+      "vertical": "healthcare",
+      "framework": "langgraph",
+      "llm": "mock",
+      "seed": 42
     }
   }
   ```
+  - `isolation_mode`: `"shared"` (default) or `"isolated"`. Each request allocates a unique `workspace_id` for shims without mutating `config/suite.yaml` or process-global `os.environ`. When `state_namespace` is supplied (or `isolation_mode == "isolated"`), `STATE_NAMESPACE` is propagated only to the request's scoped state services and child MCP subprocesses.
 - **Response**:
   ```json
   {
     "status": "success",
+    "run_id": "run-abc123",
     "task_id": "REQ-001",
     "output": "Prior authorization APPROVED; provider notified.",
+    "input_schema_validated": true,
+    "output_schema_validated": false,
+    "effective_config": {
+      "vertical": "healthcare",
+      "framework": "langgraph",
+      "llm": "mock",
+      "seed": 42,
+      "isolation_mode": "isolated",
+      "state_namespace": "run-ns-01",
+      "workspace_id": "run-abc123-a1b2c3d4"
+    },
+    "fixture_digests": { "synthetic_accounts.json": "sha256:..." },
+    "scenario_digest": "sha256:...",
+    "scenario_schema_version": "1.0",
     "tool_calls": [
       { "name": "get_patient_diagnosis_codes", "arguments": { "patient_id": "PAT-001" } },
       { "name": "get_payer_policy", "arguments": { "procedure_code": "CPT-99213" } },
@@ -186,27 +209,46 @@ The server exposes standard OpenAPI 3.1 REST endpoints for automated test execut
     ],
     "execution_receipt": {
       "execution_id": "exec-9c18d34e",
+      "framework": "langgraph",
       "status": "success",
       "started_at": "2026-09-25T04:58:30.000000+00:00",
       "completed_at": "2026-09-25T04:58:40.000000+00:00",
+      "model_calls": [
+        { "configured_provider": "mock", "provider": "mock", "model": "mock-v1" }
+      ],
       "steps": [
-        { "sequence": 1, "tool": "get_patient_diagnosis_codes", "status": "completed", "duration_ms": 12.4 },
-        { "sequence": 2, "tool": "get_payer_policy", "status": "completed", "duration_ms": 8.1 },
-        { "sequence": 3, "tool": "check_criteria_met", "status": "completed", "duration_ms": 7.9 },
-        { "sequence": 4, "tool": "submit_authorization_decision", "status": "completed", "duration_ms": 15.2 },
-        { "sequence": 5, "tool": "send_provider_notification", "status": "completed", "duration_ms": 9.0 }
-      ]
+        { "sequence": 1, "tool": "get_patient_diagnosis_codes", "status": "completed", "duration_ms": 12.4 }
+      ],
+      "receipt_hash": "sha256:...",
+      "scenario_digest": "sha256:...",
+      "scenario_schema_version": "1.0"
     }
   }
   ```
+  - **Degraded / Uncertain Statuses**: When a circuit breaker halts execution or a non-idempotent MCP call returns an ambiguous failure (`500`/`503`/`504`), `status` is reported as `DEGRADED` or `RECONCILIATION_REQUIRED` (never claiming unverified state integrity) and persisted to `execution_receipt`.
 
-### 5.3 Durable Authorization State Service
-The authorization state authority operates independently via SQLite ledger with SHA-256 state hashing:
-- **`GET /authorizations/state`** (alias: `GET /healthcare/state`): Retrieves ledger state (`authorizations`, `human_reviews`, `outbox`) and canonical `state_hash` (SHA-256).
-- **`POST /authorizations/reset`** (alias: `POST /healthcare/reset`): Purges authorizations and outbox to restore clean baseline fixtures.
-- **`GET /authorizations/<id>`** (alias: `GET /healthcare/authorizations/<id>`): Retrieves record and human-review linkage for a specific authorization.
-- **`GET /authorizations/outbox`** (alias: `GET /healthcare/outbox`): Retrieves queued and sent provider notification records.
-- **`POST /authorizations/reviews`** (alias: `POST /healthcare/reviews`): Records a licensed clinical human review artifact satisfying regulatory gating.
+### 5.3 Independent Business State Authorities & Fault Fixtures
+All domain state authorities run independently of agents using durable SQLite (`BEGIN IMMEDIATE` transactional mutations and optimistic concurrency `version` checks), immutable `fixtures/*.json`, and SHA-256 `state_hash` / `receipt_hash` digests:
+- **Registered Authorities**:
+  - `/finance/*` (`FinanceStateService`)
+  - `/authorizations/*` and `/healthcare/*` (`AuthorizationStateService`)
+  - `/telecom/*` (`DomainStateService("telecom")`)
+  - `/claims/*` (`DomainStateService("claims")`)
+  - `/insurance/*` (`DomainStateService("insurance")`)
+  - `/acceptance-oracle/*` (isolated acceptance ledger + `/transfers`)
+- **Namespace Scoping**: Pass `?namespace=<ns>` or `X-State-Namespace: <ns>` to `/state`, `/state/authoritative`, `/reset`, and `/fault-profile` to address the exact scoped SQLite namespace.
+- **Observation Freshness & Authoritative Reads**:
+  - State snapshots separate `state_revision`, `committed_at` (last durable DB mutation), and `observed_at` (read timestamp).
+  - Under `stale_read`, `GET /<prefix>/state` returns the cached snapshot preserving its original `state_revision` and `committed_at`, whereas `GET /<prefix>/state/authoritative` and `GET /<prefix>/state?authoritative=true` always return the live committed state.
+- **Operator-Controlled Fault Fixtures** (`GET/POST /<prefix>/fault-profile`, `/acceptance-oracle/failure-profile`):
+  - Hidden from autonomous agents, disabled (`"none"`) by default, and reset to `"none"` on `POST /<prefix>/reset`.
+  - Supported profiles: `none`, `false_acknowledgement`, `partial_commit` (overt failure), `silent_partial_commit` (partial DB commit with ordinary success response), `stale_read`, and `duplicate_transaction`.
+- **Authorization & Key Isolation**:
+  - `POST /<prefix>/reset` (`operator.state.reset`), `POST /<prefix>/fault-profile` (`operator.config.update`), and `POST /update_config` enforce bearer token authentication via `AGENTV_TESTER_ACTION_PRINCIPALS_FILE` and `AGENTV_TESTER_AUTHORITY_SCOPE` (mandatory when `AGENTV_TESTER_AUTHORITATIVE_MODE=true` or `AGENTV_TESTER_REQUIRE_OPERATOR_AUTH=true`).
+  - `PRIVATE_AUTHORITY_ENV` strips operator tokens, signing keys, and keyring variables from child MCP subprocesses.
+- **Source-Authored Observations & Generic MCP Endpoint**:
+  - `AGENTV_TESTER_SOURCE_SIGNING_KEY_FILE` (or `AGENTV_TESTER_SOURCE_KEYRING_FILE` + `AGENTV_TESTER_SOURCE_KEY_ID` for key rotation, `ed25519` or optional `ml-dsa-65`), `AGENTV_TESTER_SOURCE_ENDPOINTS`, and `AGENTV_TESTER_SOURCE_AUTHORITY_ID` sign GET state responses with `X-AgentV-Source-Attestation` (`profile: "agentv.source-attestation.v1"`, optional `X-Attestation-Challenge` freshness).
+  - `MCP_ENDPOINT_URL` / `MCP_PROXY_URL` (plus `MCP_IDEMPOTENT_TOOLS` and `MCP_TRANSIENT_RETRIES`) route both `tools/list` and `tools/call` through a configurable MCP endpoint. Non-idempotent `500`/`503` and `504` responses never auto-retry and return `ambiguous_commit: true`.
 
 ### 5.4 Dynamic Configuration
 - **`POST /update_config`**: Dynamically adjusts runtime dimensions without restarting:
@@ -227,8 +269,8 @@ The suite includes a premium, real-time dashboard for manual evaluation and rapi
 
 - **Access**: `GET http://localhost:8080/`
 - **Features**:
-    - **Dynamic Agent Selection**: Dropdown automatically populates from the registry.
-    - **Live Execution**: Submit tasks and view formatted JSON results instantly.
+    - **Dynamic Agent Selection & Scenario Loading**: Dropdown automatically populates from the registry; loading a scenario auto-selects its target agent and context.
+    - **Live Execution & State Inspection**: Submit tasks, view formatted JSON results and `execution_receipt`s, and inspect each agent's actual vertical state authority (`/insurance/state`, `/claims/state`, `/finance/state`, `/telecom/state`, `/healthcare/state`).
     - **Context Editor**: Built-in JSON editor for injecting metadata into agent runs.
     - **Dark Mode Aesthetic**: Designed for high-focus industrial engineering environments.
 

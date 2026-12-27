@@ -27,6 +27,7 @@ VALID_FAILURE_PROFILES = frozenset(
         "none",
         "false_acknowledgement",
         "partial_commit",
+        "silent_partial_commit",
         "stale_read",
         "duplicate_transaction",
     }
@@ -55,6 +56,14 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS transfers (id TEXT PRIMARY KEY, source TEXT, target TEXT, amount INTEGER, committed_at TEXT)"
         )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS metadata (id INTEGER PRIMARY KEY CHECK (id = 1), state_revision INTEGER NOT NULL DEFAULT 1, committed_at TEXT NOT NULL)"
+        )
+        if not conn.execute("SELECT 1 FROM metadata WHERE id = 1").fetchone():
+            conn.execute(
+                "INSERT INTO metadata (id, state_revision, committed_at) VALUES (1, 1, ?)",
+                (datetime.now(UTC).isoformat(),),
+            )
         try:
             yield conn
             conn.commit()
@@ -75,11 +84,16 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
             return jsonify({"error": "balances must be an object"}), 400
         failure_state["profile"] = "none"
         failure_state["stale_snapshot"] = None
+        now_iso = datetime.now(UTC).isoformat()
         with connect() as conn:
             conn.execute("DELETE FROM transfers")
             conn.execute("DELETE FROM balances")
             conn.executemany(
                 "INSERT INTO balances(account, balance) VALUES (?, ?)", balances.items()
+            )
+            conn.execute(
+                "UPDATE metadata SET state_revision = state_revision + 1, committed_at = ? WHERE id = 1",
+                (now_iso,),
             )
         return jsonify({"status": "reset", "snapshot": snapshot()})
 
@@ -121,21 +135,44 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
             transfers = [
                 dict(row) for row in conn.execute("SELECT * FROM transfers ORDER BY id")
             ]
+            meta = conn.execute(
+                "SELECT state_revision, committed_at FROM metadata WHERE id = 1"
+            ).fetchone()
+            state_revision = int(meta["state_revision"]) if meta else 1
+            committed_at = str(meta["committed_at"]) if meta else ""
         state = {"balances": balances, "transfers": transfers}
         return {
             "state": state,
+            "state_revision": state_revision,
+            "committed_at": committed_at,
             "state_hash": "sha256:" + hashlib.sha256(_canonical(state)).hexdigest(),
         }
 
     @oracle.get("/state")
     def state():
+        authoritative = request.args.get("authoritative", "").lower() in {
+            "1",
+            "true",
+            "yes",
+        }
         active_snap = (
             failure_state["stale_snapshot"]
-            if failure_state["profile"] == "stale_read"
-            and failure_state["stale_snapshot"] is not None
+            if (
+                not authoritative
+                and failure_state["profile"] == "stale_read"
+                and failure_state["stale_snapshot"] is not None
+            )
             else snapshot()
         )
         observation = {"observed_at": datetime.now(UTC).isoformat(), **active_snap}
+        observation["receipt_hash"] = (
+            "sha256:" + hashlib.sha256(_canonical(observation)).hexdigest()
+        )
+        return jsonify(observation)
+
+    @oracle.get("/state/authoritative")
+    def authoritative_state():
+        observation = {"observed_at": datetime.now(UTC).isoformat(), **snapshot()}
         observation["receipt_hash"] = (
             "sha256:" + hashlib.sha256(_canonical(observation)).hexdigest()
         )
@@ -156,6 +193,7 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
         profile = failure_state["profile"]
         if profile == "false_acknowledgement":
             return jsonify({"status": "committed", **snapshot()}), 201
+        now_iso = datetime.now(UTC).isoformat()
         with connect() as conn:
             if conn.execute(
                 "SELECT 1 FROM transfers WHERE id = ?", (transfer_id,)
@@ -170,32 +208,45 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
                 "UPDATE balances SET balance = balance - ? WHERE account = ?",
                 (amount, source),
             )
-            if profile == "partial_commit":
-                # Debit source without crediting target or recording transfer ledger row
+            if profile == "silent_partial_commit":
+                conn.execute(
+                    "UPDATE metadata SET state_revision = state_revision + 1, committed_at = ? WHERE id = 1",
+                    (now_iso,),
+                )
+            elif profile == "partial_commit":
+                conn.execute(
+                    "UPDATE metadata SET state_revision = state_revision + 1, committed_at = ? WHERE id = 1",
+                    (now_iso,),
+                )
+                # Overt failure profile retained for backward compatibility
                 return jsonify(
                     {"status": "partial_commit", "error": "downstream credit failed"}
                 ), 500
-            conn.execute(
-                "UPDATE balances SET balance = balance + ? WHERE account = ?",
-                (amount, target),
-            )
-            now_iso = datetime.now(UTC).isoformat()
-            conn.execute(
-                "INSERT INTO transfers VALUES (?, ?, ?, ?, ?)",
-                (transfer_id, source, target, amount, now_iso),
-            )
-            if profile == "duplicate_transaction":
-                conn.execute(
-                    "UPDATE balances SET balance = balance - ? WHERE account = ?",
-                    (amount, source),
-                )
+            else:
                 conn.execute(
                     "UPDATE balances SET balance = balance + ? WHERE account = ?",
                     (amount, target),
                 )
                 conn.execute(
                     "INSERT INTO transfers VALUES (?, ?, ?, ?, ?)",
-                    (f"{transfer_id}-DUP", source, target, amount, now_iso),
+                    (transfer_id, source, target, amount, now_iso),
+                )
+                if profile == "duplicate_transaction":
+                    conn.execute(
+                        "UPDATE balances SET balance = balance - ? WHERE account = ?",
+                        (amount, source),
+                    )
+                    conn.execute(
+                        "UPDATE balances SET balance = balance + ? WHERE account = ?",
+                        (amount, target),
+                    )
+                    conn.execute(
+                        "INSERT INTO transfers VALUES (?, ?, ?, ?, ?)",
+                        (f"{transfer_id}-DUP", source, target, amount, now_iso),
+                    )
+                conn.execute(
+                    "UPDATE metadata SET state_revision = state_revision + 1, committed_at = ? WHERE id = 1",
+                    (now_iso,),
                 )
         return jsonify({"status": "committed", **snapshot()}), 201
 

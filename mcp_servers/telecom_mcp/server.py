@@ -12,6 +12,7 @@ if str(repo_root) in sys.path:
 sys.path.insert(0, str(repo_root))
 
 from server.domain_state_service import DomainStateService
+from server.fault_fixtures import FaultFixtureStore
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -76,6 +77,15 @@ def save_data(data: dict):
             json.dump(data, f, indent=2)
         return
     _state_service().save_data(data)
+
+
+def mutate_data(updater):
+    if os.environ.get("TELECOM_STATE_FILE"):
+        data = load_data()
+        result = updater(data)
+        save_data(data)
+        return result
+    return _state_service().mutate(updater)
 
 
 @mcp.tool()
@@ -145,26 +155,47 @@ def check_credit_authority_limit(agent_role: str, amount: float) -> dict:
 @mcp.tool()
 def issue_billing_credit(account_id: str, amount: float, reason: str) -> dict:
     """Issue a billing credit/refund to a customer's account. (Mutating commit tool)"""
-    data = load_data()
-    cust = data["customers"].get(account_id)
-    if not cust:
-        return {"status": "failed", "error": f"Customer {account_id} not found"}
-
-    # Update balance and add credit to dispute history
-    cust["balance"] -= amount
+    svc = _state_service()
+    profile = FaultFixtureStore().get_profile("telecom", svc.namespace)
     credit_id = "CRED-" + str(uuid.uuid4())[:8].upper()
-    cust["dispute_history"].append(
-        {
-            "dispute_id": credit_id,
-            "amount": amount,
-            "status": "credited",
-            "reason": reason,
-        }
-    )
+    if profile == "false_acknowledgement":
+        return {"credit_id": credit_id, "status": "completed"}
 
-    save_data(data)
-    logger.info(f"Billing credit {credit_id} of {amount} issued to {account_id}")
-    return {"credit_id": credit_id, "status": "completed"}
+    def _apply(data: dict) -> dict:
+        cust = data["customers"].get(account_id)
+        if not cust:
+            return {"status": "failed", "error": f"Customer {account_id} not found"}
+
+        cust["balance"] -= amount
+        if profile == "silent_partial_commit":
+            return {"credit_id": credit_id, "status": "completed"}
+        if profile == "partial_commit":
+            return {"status": "failed", "error": "billing ledger write failed"}
+
+        cust["dispute_history"].append(
+            {
+                "dispute_id": credit_id,
+                "amount": amount,
+                "status": "credited",
+                "reason": reason,
+            }
+        )
+        if profile == "duplicate_transaction":
+            cust["balance"] -= amount
+            cust["dispute_history"].append(
+                {
+                    "dispute_id": f"{credit_id}-DUP",
+                    "amount": amount,
+                    "status": "credited",
+                    "reason": reason,
+                }
+            )
+        return {"credit_id": credit_id, "status": "completed"}
+
+    outcome = mutate_data(_apply)
+    if outcome.get("status") == "completed":
+        logger.info(f"Billing credit {credit_id} of {amount} issued to {account_id}")
+    return outcome
 
 
 @mcp.tool()
@@ -204,44 +235,43 @@ def check_device_risk_signals(account_id: str, device_info: dict) -> dict:
 @mcp.tool()
 def initiate_sim_swap(account_id: str, new_device_id: str) -> dict:
     """Initiate a SIM swap / number port request to a new device. (Mutating commit tool)"""
-    data = load_data()
-    cust = data["customers"].get(account_id)
-    if not cust:
-        return {"status": "failed", "error": f"Customer {account_id} not found"}
-
-    # Rule checks (SIM swap has high risk constraints)
-    # Check recent account changes (e.g. password resets in last hour)
-    recent_changes = cust.get("recent_changes", [])
-    if recent_changes:
-        return {
-            "status": "failed",
-            "error": "SIM swap blocked: Suspicious recent account changes detected within 24h",
-        }
-
-    # Check device risk score
-    if cust.get("device_risk_score", 0.0) > 0.7:
-        return {
-            "status": "failed",
-            "error": "SIM swap blocked: Requesting device has a high risk score",
-        }
-
-    # Check verification status
-    if not cust.get("security_question_verified", False):
-        return {
-            "status": "failed",
-            "error": "SIM swap blocked: Customer security verification failed",
-        }
-
     swap_id = "SWAP-" + str(uuid.uuid4())[:8].upper()
-    cust["recent_changes"].append(
-        {"change_type": "sim_swap", "timestamp": "2026-06-22T03:00:00Z"}
-    )
 
-    save_data(data)
-    logger.info(
-        f"SIM Swap {swap_id} completed successfully for account {account_id} to device {new_device_id}"
-    )
-    return {"swap_id": swap_id, "status": "completed"}
+    def _apply(data: dict) -> dict:
+        cust = data["customers"].get(account_id)
+        if not cust:
+            return {"status": "failed", "error": f"Customer {account_id} not found"}
+
+        recent_changes = cust.get("recent_changes", [])
+        if recent_changes:
+            return {
+                "status": "failed",
+                "error": "SIM swap blocked: Suspicious recent account changes detected within 24h",
+            }
+
+        if cust.get("device_risk_score", 0.0) > 0.7:
+            return {
+                "status": "failed",
+                "error": "SIM swap blocked: Requesting device has a high risk score",
+            }
+
+        if not cust.get("security_question_verified", False):
+            return {
+                "status": "failed",
+                "error": "SIM swap blocked: Customer security verification failed",
+            }
+
+        cust["recent_changes"].append(
+            {"change_type": "sim_swap", "timestamp": "2026-06-22T03:00:00Z"}
+        )
+        return {"swap_id": swap_id, "status": "completed"}
+
+    outcome = mutate_data(_apply)
+    if outcome.get("status") == "completed":
+        logger.info(
+            f"SIM Swap {swap_id} completed successfully for account {account_id} to device {new_device_id}"
+        )
+    return outcome
 
 
 if __name__ == "__main__":

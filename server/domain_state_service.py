@@ -15,7 +15,12 @@ from typing import Any
 
 from flask import Blueprint, jsonify, request
 
-from core.action_authority import OPERATOR_RESET_PERMISSION, authorize_operator_action
+from core.action_authority import (
+    OPERATOR_CONFIG_PERMISSION,
+    OPERATOR_RESET_PERMISSION,
+    authorize_operator_action,
+)
+from server.fault_fixtures import VALID_FAULT_PROFILES, FaultFixtureStore
 
 
 def canonical_json_bytes(value: object) -> bytes:
@@ -35,9 +40,15 @@ class DomainStateService:
         namespace: str | None = None,
     ):
         self.domain = domain
+        self.env_db_var = env_db_var
         repo_root = Path(__file__).resolve().parent.parent
         self.fixture_path = repo_root / "fixtures" / fixture_filename
-        ns = namespace or os.environ.get("AGENTV_TESTER_STATE_NAMESPACE")
+        ns = (
+            namespace
+            or os.environ.get("STATE_NAMESPACE")
+            or os.environ.get("AGENTV_TESTER_STATE_NAMESPACE")
+        )
+        self.namespace = (ns or "default").strip() or "default"
         if db_path is not None:
             resolved_path = Path(db_path)
         elif os.environ.get(env_db_var):
@@ -75,10 +86,11 @@ class DomainStateService:
             return json.load(fixture)
 
     def init_db(self) -> None:
+        now_iso = datetime.now(UTC).isoformat()
         with self.get_connection() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS domain_state (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1)"
+                "CREATE TABLE IF NOT EXISTS domain_state (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, committed_at TEXT NOT NULL DEFAULT '')"
             )
             cols = {
                 row["name"]
@@ -88,13 +100,26 @@ class DomainStateService:
                 conn.execute(
                     "ALTER TABLE domain_state ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
                 )
+            if "committed_at" not in cols:
+                conn.execute(
+                    "ALTER TABLE domain_state ADD COLUMN committed_at TEXT NOT NULL DEFAULT ''"
+                )
+                conn.execute(
+                    "UPDATE domain_state SET committed_at = ? WHERE committed_at = ''",
+                    (now_iso,),
+                )
             if not conn.execute("SELECT 1 FROM domain_state WHERE id = 1").fetchone():
                 conn.execute(
-                    "INSERT INTO domain_state (id, data, version) VALUES (1, ?, 1)",
-                    (json.dumps(self.fixture_data(), sort_keys=True),),
+                    "INSERT INTO domain_state (id, data, version, committed_at) VALUES (1, ?, 1, ?)",
+                    (json.dumps(self.fixture_data(), sort_keys=True), now_iso),
                 )
 
     def data(self) -> dict[str, Any]:
+        store = FaultFixtureStore()
+        if store.get_profile(self.domain, self.namespace) == "stale_read":
+            stale = store.get_stale_snapshot(self.domain, self.namespace)
+            if isinstance(stale, dict) and isinstance(stale.get("state"), dict):
+                return deepcopy(stale["state"])
         with self.get_connection() as conn:
             row = conn.execute("SELECT data FROM domain_state WHERE id = 1").fetchone()
             assert row is not None
@@ -103,12 +128,13 @@ class DomainStateService:
     def save_data(
         self, data: dict[str, Any], expected_version: int | None = None
     ) -> int:
+        now_iso = datetime.now(UTC).isoformat()
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if expected_version is not None:
                 cur = conn.execute(
-                    "UPDATE domain_state SET data = ?, version = version + 1 WHERE id = 1 AND version = ?",
-                    (json.dumps(data, sort_keys=True), expected_version),
+                    "UPDATE domain_state SET data = ?, version = version + 1, committed_at = ? WHERE id = 1 AND version = ?",
+                    (json.dumps(data, sort_keys=True), now_iso, expected_version),
                 )
                 if cur.rowcount != 1:
                     raise RuntimeError(
@@ -116,8 +142,8 @@ class DomainStateService:
                     )
             else:
                 conn.execute(
-                    "UPDATE domain_state SET data = ?, version = version + 1 WHERE id = 1",
-                    (json.dumps(data, sort_keys=True),),
+                    "UPDATE domain_state SET data = ?, version = version + 1, committed_at = ? WHERE id = 1",
+                    (json.dumps(data, sort_keys=True), now_iso),
                 )
             row = conn.execute(
                 "SELECT version FROM domain_state WHERE id = 1"
@@ -127,6 +153,7 @@ class DomainStateService:
 
     def mutate(self, updater: Callable[[dict[str, Any]], Any]) -> Any:
         """Atomically read, transform, and persist domain state inside BEGIN IMMEDIATE."""
+        now_iso = datetime.now(UTC).isoformat()
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT data FROM domain_state WHERE id = 1").fetchone()
@@ -134,31 +161,36 @@ class DomainStateService:
             current = json.loads(row["data"])
             result = updater(current)
             conn.execute(
-                "UPDATE domain_state SET data = ?, version = version + 1 WHERE id = 1",
-                (json.dumps(current, sort_keys=True),),
+                "UPDATE domain_state SET data = ?, version = version + 1, committed_at = ? WHERE id = 1",
+                (json.dumps(current, sort_keys=True), now_iso),
             )
             return result
 
     def reset_state(self) -> dict[str, Any]:
+        now_iso = datetime.now(UTC).isoformat()
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
-                "UPDATE domain_state SET data = ?, version = version + 1 WHERE id = 1",
-                (json.dumps(self.fixture_data(), sort_keys=True),),
+                "UPDATE domain_state SET data = ?, version = version + 1, committed_at = ? WHERE id = 1",
+                (json.dumps(self.fixture_data(), sort_keys=True), now_iso),
             )
         return self.snapshot()
 
     def snapshot(self) -> dict[str, Any]:
         with self.get_connection() as conn:
             row = conn.execute(
-                "SELECT data, version FROM domain_state WHERE id = 1"
+                "SELECT data, version, committed_at FROM domain_state WHERE id = 1"
             ).fetchone()
             assert row is not None
             state = deepcopy(json.loads(row["data"]))
             version = int(row["version"])
+            committed_at = str(row["committed_at"] or "")
         return {
             "domain": self.domain,
+            "namespace": self.namespace,
             "version": version,
+            "state_revision": version,
+            "committed_at": committed_at,
             "state": state,
             "state_hash": "sha256:"
             + hashlib.sha256(canonical_json_bytes(state)).hexdigest(),
@@ -172,6 +204,21 @@ def create_domain_state_blueprint(
 ) -> Blueprint:
     bp = Blueprint(name, __name__, url_prefix=url_prefix)
 
+    def _resolve_service() -> DomainStateService:
+        ns = (
+            request.args.get("namespace")
+            or request.headers.get("X-State-Namespace")
+            or ""
+        ).strip()
+        if ns:
+            return DomainStateService(
+                service.domain,
+                service.fixture_path.name,
+                service.env_db_var,
+                namespace=ns,
+            )
+        return service
+
     @bp.post("/reset")
     def reset():
         try:
@@ -180,16 +227,94 @@ def create_domain_state_blueprint(
             )
         except PermissionError as exc:
             return jsonify({"error": str(exc)}), 403
-        return jsonify({"status": "reset", "snapshot": service.reset_state()}), 200
+        resolved = _resolve_service()
+        FaultFixtureStore().reset(resolved.domain, resolved.namespace)
+        return jsonify({"status": "reset", "snapshot": resolved.reset_state()}), 200
 
     @bp.get("/state")
     def state():
+        resolved = _resolve_service()
+        authoritative = request.args.get("authoritative", "").lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        store = FaultFixtureStore()
         observed_at = datetime.now(UTC).isoformat()
-        snapshot = service.snapshot()
+        if (
+            not authoritative
+            and store.get_profile(resolved.domain, resolved.namespace) == "stale_read"
+        ):
+            stale_snap = store.get_stale_snapshot(resolved.domain, resolved.namespace)
+            if stale_snap is not None:
+                receipt = {"observed_at": observed_at, **stale_snap}
+                receipt["receipt_hash"] = (
+                    "sha256:"
+                    + hashlib.sha256(canonical_json_bytes(receipt)).hexdigest()
+                )
+                return jsonify(receipt), 200
+        snapshot = resolved.snapshot()
         receipt = {"observed_at": observed_at, **snapshot}
         receipt["receipt_hash"] = (
             "sha256:" + hashlib.sha256(canonical_json_bytes(receipt)).hexdigest()
         )
         return jsonify(receipt), 200
+
+    @bp.get("/state/authoritative")
+    def authoritative_state():
+        resolved = _resolve_service()
+        observed_at = datetime.now(UTC).isoformat()
+        snapshot = resolved.snapshot()
+        receipt = {"observed_at": observed_at, **snapshot}
+        receipt["receipt_hash"] = (
+            "sha256:" + hashlib.sha256(canonical_json_bytes(receipt)).hexdigest()
+        )
+        return jsonify(receipt), 200
+
+    @bp.get("/fault-profile")
+    def get_fault_profile():
+        resolved = _resolve_service()
+        return jsonify(
+            {
+                "domain": resolved.domain,
+                "namespace": resolved.namespace,
+                "profile": FaultFixtureStore().get_profile(
+                    resolved.domain, resolved.namespace
+                ),
+            }
+        ), 200
+
+    @bp.post("/fault-profile")
+    def set_fault_profile():
+        try:
+            authorize_operator_action(
+                request.headers.get("Authorization"), OPERATOR_CONFIG_PERMISSION
+            )
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
+        resolved = _resolve_service()
+        payload = request.get_json(force=True) or {}
+        profile = str(payload.get("profile", "none")).strip().lower()
+        if profile not in VALID_FAULT_PROFILES:
+            return jsonify(
+                {
+                    "error": f"Invalid fault profile '{profile}'",
+                    "valid_profiles": sorted(VALID_FAULT_PROFILES),
+                }
+            ), 400
+        stale_snap = resolved.snapshot() if profile == "stale_read" else None
+        FaultFixtureStore().set_profile(
+            resolved.domain,
+            profile,
+            namespace=resolved.namespace,
+            stale_snapshot=stale_snap,
+        )
+        return jsonify(
+            {
+                "domain": resolved.domain,
+                "namespace": resolved.namespace,
+                "profile": profile,
+            }
+        ), 200
 
     return bp

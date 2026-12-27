@@ -82,3 +82,4 @@ data/processed/
 artifacts/
 temp/
 /tasks/
+.agent_workspace/

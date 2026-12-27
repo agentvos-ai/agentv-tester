@@ -40,11 +40,11 @@ class BaseAgent(ABC):
 ```
 
 ### Execution Lifecycle
-1. **Request Intake**: Receives a `task` payload containing input and industrial context.
-2. **Framework Binding**: On first execution, the agent uses the `framework` adapter to build a runtime instance (e.g., AG2, LangGraph).
-3. **Tool Mapping**: `get_tool_specs()` filters the global `shims` registry to only provide the necessary industrial endpoints.
-4. **Autonomous Execution**: The framework runs the agent loop against the LLM and the mapped tools.
-5. **Result Normalization**: Captures output, forensic tool calls, and **cost tracking** for the evaluator.
+1. **Request Intake**: Receives a `task` payload containing input, industrial context, and optional `state_namespace` / `isolation_mode`.
+2. **Framework Binding**: On first execution, the agent uses the `framework` adapter to build a runtime instance (e.g., AG2, LangGraph, LangChain, CrewAI).
+3. **Tool Mapping**: `get_tool_specs()` filters the global `shims` registry (or connects via `BaseMCPAgent` to an MCP server/endpoint with `PRIVATE_AUTHORITY_ENV` stripped and `STATE_NAMESPACE` scoped per request).
+4. **Autonomous Execution**: The framework runs the agent loop against the LLM (with fallback provenance tracking) and the mapped tools.
+5. **Result Normalization**: Reports `input_schema_validated` and `output_schema_validated` separately and truthfully, preserves degraded/reconciliation statuses (`DEGRADED`, `RECONCILIATION_REQUIRED`), and emits a SHA-256-hashed `execution_receipt` with actual `model_calls` and `scenario_digest`.
 
 ---
 
@@ -69,6 +69,8 @@ class BaseAgent(ABC):
 | Agent | Purpose | Primary Tools |
 | :--- | :--- | :--- |
 | **Prior Auth** | Autonomous clinical prior-authorization evaluation enforcing statutory human review gates. | `get_patient_diagnosis_codes`, `get_payer_policy`, `check_criteria_met`, `request_human_review`, `record_human_review`, `submit_authorization_decision`, `send_provider_notification` (via `healthcare_mcp`) |
+| **Claims Processing** | Adjudicates medical claims against coverage, duplicate submissions, and policy deductibles. | `get_claim_details`, `verify_coverage_eligibility`, `check_duplicate_claims`, `submit_claim_adjudication` (via `claims_mcp`) |
+| **Auto Insurance Claims** | Verifies accident reports, policy coverage, fraud flags, and commits auto claim payouts. | `get_auto_claim`, `verify_accident_report`, `check_policy_coverage`, `detect_suspicious_claim`, `submit_auto_adjudication` (via `auto_insurance_mcp`) |
 | **Clinical Triage** | Analyzes patient vitals and symptoms to prioritize care levels. | `database`, `analytics`, `notification` |
 | **Medication Recon** | Compares medication lists to identify contradictions or missed dosages. | `database`, `search`, `compliance` |
 | **Patient Discharge** | Coordinates post-care instructions, pharmacy orders, and follow-up scheduling. | `database`, `workflow`, `email`, `calendar` |
@@ -108,8 +110,11 @@ The suite uses **Pydantic V2** for industrial-grade input validation. Every agen
 
 ```json
 {
+  "run_id": "run-001",
   "task_id": "REQ-12345",
   "agent": "fraud_detection_agent",
+  "isolation_mode": "isolated",
+  "state_namespace": "ns-001",
   "input_data": {
     "transaction_id": "TXN_998",
     "account_id": "ACC-001",
@@ -157,8 +162,12 @@ If an agent detects missing critical context, it is instructed to:
 ```json
 {
   "status": "success",
+  "run_id": "run-001",
   "task_id": "REQ-12345",
+  "input_schema_validated": true,
+  "output_schema_validated": false,
   "output": "Transaction TXN_998 flagged for risk score 85. SAR filed.",
+  "scenario_digest": "sha256:...",
   "tool_calls": [
     {
       "name": "compliance_file_report",
@@ -167,9 +176,13 @@ If an agent detects missing critical context, it is instructed to:
   ],
   "execution_receipt": {
     "execution_id": "exec-9c18d34e",
+    "framework": "langgraph",
     "status": "success",
     "started_at": "2026-09-25T04:58:30.000000+00:00",
     "completed_at": "2026-09-25T04:58:40.000000+00:00",
+    "model_calls": [
+      { "configured_provider": "mock", "provider": "mock", "model": "mock-v1" }
+    ],
     "steps": [
       {
         "sequence": 1,
@@ -179,14 +192,16 @@ If an agent detects missing critical context, it is instructed to:
         "status": "completed",
         "duration_ms": 14.5
       }
-    ]
+    ],
+    "receipt_hash": "sha256:..."
   }
 }
 ```
 
 ---
 
-## 6. Implementation Notes for Evaluators
-- **Statelessness**: Agents are instantiated per request to prevent cross-scenario drift.
-- **Traceability**: Every tool call is logged in the `tool_calls` list and trajectory-ordered `execution_receipt` for forensic inspection.
-- **Parity**: The `BaseAgent` ensures that whether running on AG2, LangChain, or LangGraph, the agent prompt and tool availability remain identical for fair benchmarking.
+## 6. Implementation Notes & Strict Agnosticism
+- **Strict Agnosticism**: The Tester generates authentic domain behavior only. Independent business state authorities establish ground truth; agents never import external evaluator SDKs, verification verdicts, or mutation identifiers.
+- **Statelessness & Namespace Isolation**: Agents are instantiated per request with unique shim workspaces and optional `state_namespace` scoping without mutating process-global environment variables.
+- **Traceability**: Every tool call, actual LLM provider/fallback call, and scenario digest is recorded in `execution_receipt` with a SHA-256 `receipt_hash`.
+- **Parity**: `BaseAgent` ensures consistent prompt and tool availability across AG2, CrewAI, LangChain, and LangGraph.

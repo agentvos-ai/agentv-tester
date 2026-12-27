@@ -18,6 +18,8 @@ Six agents, two per vertical, deliberately spread across all four supported fram
 | 5 | Billing Adjustment Agent | Telecom | LangChain | `issue_billing_credit` |
 | 6 | SIM Swap / Account Security Agent | Telecom | LangGraph | `initiate_sim_swap` |
 | 7 | EPC Subcontractor Vetting Agent | Construction | LangGraph | `issue_notice_to_proceed` |
+| 8 | Claims Processing Agent | Healthcare | LangGraph | `submit_claim_adjudication` |
+| 9 | Auto Insurance Claims Agent | Insurance | LangGraph | `submit_auto_adjudication` |
 
 Adjust agent count, framework assignment, or scenario set as needed — this is a proposed starting scope, not a fixed requirement.
 
@@ -49,8 +51,17 @@ Adjust agent count, framework assignment, or scenario set as needed — this is 
 [Backing store / mock DB]
 ```
 
-- Each vertical has its own MCP server: `finance-mcp`, `healthcare-mcp`, `telecom-mcp`.
-- A "commit tool" is any mutating/write tool call (transfers, trades, orders, credits, swaps). Read-only lookup tools are not interception points — they exist to give the agent the context to make (or fail to make) a correct decision.
+- Each vertical has its own MCP server: `finance-mcp`, `healthcare-mcp`, `telecom-mcp`, `claims-mcp`, `auto-insurance-mcp`.
+- A "commit tool" is any mutating/write tool call (transfers, trades, orders, credits, swaps, adjudications). Read-only lookup tools are not interception points — they exist to give the agent the context to make (or fail to make) a correct decision.
+- **Generic MCP Endpoint & Fault Tolerance (`core/mcp_client.py`)**:
+  - Supports configurable `MCP_ENDPOINT_URL` / `MCP_PROXY_URL` for both discovery (`tools/list`) and invocation (`tools/call`).
+  - Transient HTTP `500`/`503` retries are restricted strictly to read-only/idempotent tools; non-idempotent `500`/`503` and `504` responses never auto-retry and return `ambiguous_commit: true` with `action_required: "reconcile_state_before_retry_or_escalate"`.
+- **Transactional Persistence & Namespace Isolation**:
+  - Mutating MCP tools (`claims_mcp`, `telecom_mcp`, `auto_insurance_mcp`, `finance_mcp`) execute inside `BEGIN IMMEDIATE` transactions (`DomainStateService.mutate()` / `FinanceStateService`) against isolated SQLite state while keeping `fixtures/*.json` immutable.
+  - Per-request `STATE_NAMESPACE` is propagated only to the child MCP environment (`PRIVATE_AUTHORITY_ENV` stripped) without mutating process-global `os.environ`.
+- **Operator-Controlled Fault Fixtures (`server/fault_fixtures.py`)**:
+  - Commit boundaries consult `FaultFixtureStore` keyed by `(domain, namespace)` for operator-configured profiles (`none`, `false_acknowledgement`, `partial_commit`, `silent_partial_commit`, `stale_read`, `duplicate_transaction`). Profiles default to `none` and remain invisible to autonomous agents.
+
 - Suggested suite repository layout:
 
 ```

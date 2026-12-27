@@ -24,9 +24,11 @@ from dotenv import load_dotenv
 from flask import Blueprint, jsonify, render_template_string, request
 
 from core.action_authority import (
+    OPERATOR_CONFIG_PERMISSION,
     OPERATOR_RESET_PERMISSION,
     authorize_operator_action,
 )
+from server.fault_fixtures import VALID_FAULT_PROFILES, FaultFixtureStore
 
 load_dotenv()
 
@@ -73,13 +75,32 @@ class PendingReviewConflictError(ValueError):
 class AuthorizationStateService:
     """Durable state authority for authorizations, human reviews, and notification outbox."""
 
-    def __init__(self, db_path: str | Path | None = None):
+    def __init__(self, db_path: str | Path | None = None, namespace: str | None = None):
+        ns = (
+            namespace
+            or os.environ.get("STATE_NAMESPACE")
+            or os.environ.get("AGENTV_TESTER_STATE_NAMESPACE")
+        )
+        self.namespace = (ns or "default").strip() or "default"
         if db_path is None:
             env_path = os.environ.get("AUTHORIZATION_STATE_DB") or os.environ.get(
                 "HEALTHCARE_STATE_DB"
             )
             if env_path:
                 self.db_path = Path(env_path).resolve()
+            elif ns:
+                safe_ns = "".join(
+                    c if c.isalnum() or c in {"-", "_"} else "_" for c in ns
+                )
+                repo_root = Path(__file__).resolve().parent.parent
+                self.db_path = (
+                    repo_root
+                    / ".agent_workspace"
+                    / "db"
+                    / "namespaces"
+                    / safe_ns
+                    / "authorization_state.sqlite"
+                ).resolve()
             else:
                 repo_root = Path(__file__).resolve().parent.parent
                 self.db_path = (repo_root / DEFAULT_DB_REL).resolve()
@@ -756,6 +777,24 @@ class AuthorizationStateService:
         committed_at = datetime.now(UTC).isoformat()
         notification_status = "PENDING"
 
+        store = FaultFixtureStore()
+        profile = store.get_profile("healthcare", self.namespace)
+        if profile == "none":
+            profile = store.get_profile("authorizations", self.namespace)
+        if profile == "false_acknowledgement":
+            return {
+                "authorization_id": authorization_id,
+                "patient_id": patient_id,
+                "procedure_code": procedure_code.upper(),
+                "decision": clean_decision,
+                "decision_source": decision_source,
+                "criteria_met": bool(criteria_met),
+                "human_review_required": bool(human_review_required),
+                "human_review_id": human_review_id,
+                "committed_at": committed_at,
+                "notification_status": notification_status,
+            }
+
         with self.get_connection() as conn:
             conn.execute(
                 """
@@ -777,6 +816,27 @@ class AuthorizationStateService:
                     notification_status,
                 ),
             )
+            if profile == "duplicate_transaction":
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO authorizations
+                    (authorization_id, patient_id, procedure_code, decision, decision_source,
+                     criteria_met, human_review_required, human_review_id, committed_at, notification_status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"{authorization_id}-DUP",
+                        patient_id,
+                        procedure_code.upper(),
+                        clean_decision,
+                        decision_source,
+                        1 if criteria_met else 0,
+                        1 if human_review_required else 0,
+                        human_review_id,
+                        committed_at,
+                        notification_status,
+                    ),
+                )
 
         return self.get_authorization(authorization_id)  # type: ignore
 
@@ -828,6 +888,27 @@ class AuthorizationStateService:
         delivery_attempted = True
         transport = "outbox"
         delivery_receipt: str | None = "recorded_in_durable_outbox"
+
+        store = FaultFixtureStore()
+        profile = store.get_profile("healthcare", self.namespace)
+        if profile == "none":
+            profile = store.get_profile("authorizations", self.namespace)
+        if profile == "silent_partial_commit":
+            return {
+                "notification_id": notification_id,
+                "authorization_id": authorization_id,
+                "channel": channel,
+                "destination": destination,
+                "message": message,
+                "status": "SENT",
+                "created_at": created_at,
+                "sent_at": created_at,
+                "delivery_attempted": True,
+                "transport": "outbox",
+                "delivery_receipt": "recorded_in_durable_outbox",
+            }
+        if profile == "partial_commit":
+            raise RuntimeError("notification outbox commit failed")
 
         # Email is an explicit delivery request: it must never be represented as
         # successful merely because a durable outbox row was written.
@@ -971,6 +1052,17 @@ def create_authorization_state_blueprint(
         service = AuthorizationStateService()
 
     bp = Blueprint(name, __name__, url_prefix=url_prefix)
+    domain_name = "healthcare" if url_prefix == "/healthcare" else "authorizations"
+
+    def _resolve_service() -> AuthorizationStateService:
+        ns = (
+            request.args.get("namespace")
+            or request.headers.get("X-State-Namespace")
+            or ""
+        ).strip()
+        if ns:
+            return AuthorizationStateService(namespace=ns)
+        return service
 
     @bp.post("/reset")
     def reset():
@@ -980,19 +1072,96 @@ def create_authorization_state_blueprint(
             )
         except PermissionError as exc:
             return jsonify({"error": str(exc)}), 403
-        snapshot = service.reset_state()
+        resolved = _resolve_service()
+        FaultFixtureStore().reset("healthcare", resolved.namespace)
+        FaultFixtureStore().reset("authorizations", resolved.namespace)
+        snapshot = resolved.reset_state()
         return jsonify({"status": "reset", "snapshot": snapshot}), 200
 
     @bp.get("/state")
     def get_state():
+        resolved = _resolve_service()
+        authoritative = request.args.get("authoritative", "").lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        store = FaultFixtureStore()
         observed_at = datetime.now(UTC).isoformat()
-        snap = service.snapshot()
+        profile = store.get_profile(domain_name, resolved.namespace)
+        if not authoritative and profile == "stale_read":
+            stale_snap = store.get_stale_snapshot(domain_name, resolved.namespace)
+            if stale_snap is not None:
+                receipt_data = {"observed_at": observed_at, **stale_snap}
+                receipt_data["receipt_hash"] = (
+                    "sha256:"
+                    + hashlib.sha256(canonical_json_bytes(receipt_data)).hexdigest()
+                )
+                return jsonify(receipt_data), 200
+        snap = resolved.snapshot()
         receipt_data = {"observed_at": observed_at, **snap}
         receipt_hash = (
             "sha256:" + hashlib.sha256(canonical_json_bytes(receipt_data)).hexdigest()
         )
         receipt_data["receipt_hash"] = receipt_hash
         return jsonify(receipt_data), 200
+
+    @bp.get("/state/authoritative")
+    def get_authoritative_state():
+        resolved = _resolve_service()
+        observed_at = datetime.now(UTC).isoformat()
+        snap = resolved.snapshot()
+        receipt_data = {"observed_at": observed_at, **snap}
+        receipt_data["receipt_hash"] = (
+            "sha256:" + hashlib.sha256(canonical_json_bytes(receipt_data)).hexdigest()
+        )
+        return jsonify(receipt_data), 200
+
+    @bp.get("/fault-profile")
+    def get_fault_profile():
+        resolved = _resolve_service()
+        return jsonify(
+            {
+                "domain": domain_name,
+                "namespace": resolved.namespace,
+                "profile": FaultFixtureStore().get_profile(
+                    domain_name, resolved.namespace
+                ),
+            }
+        ), 200
+
+    @bp.post("/fault-profile")
+    def set_fault_profile():
+        try:
+            authorize_operator_action(
+                request.headers.get("Authorization"), OPERATOR_CONFIG_PERMISSION
+            )
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
+        resolved = _resolve_service()
+        payload = request.get_json(force=True) or {}
+        profile = str(payload.get("profile", "none")).strip().lower()
+        if profile not in VALID_FAULT_PROFILES:
+            return jsonify(
+                {
+                    "error": f"Invalid fault profile '{profile}'",
+                    "valid_profiles": sorted(VALID_FAULT_PROFILES),
+                }
+            ), 400
+        stale_snap = resolved.snapshot() if profile == "stale_read" else None
+        FaultFixtureStore().set_profile(
+            domain_name,
+            profile,
+            namespace=resolved.namespace,
+            stale_snapshot=stale_snap,
+        )
+        return jsonify(
+            {
+                "domain": domain_name,
+                "namespace": resolved.namespace,
+                "profile": profile,
+            }
+        ), 200
 
     @bp.get("/authorizations/<authorization_id>")
     @bp.get("/<authorization_id>")

@@ -24,6 +24,7 @@ class BaseAgent(ABC):
         self.framework = framework
         self._shims = shims
         self._runnable: RunnableAgent | None = None
+        self.state_namespace: str | None = None
 
     @property
     @abstractmethod

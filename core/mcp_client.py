@@ -37,7 +37,9 @@ _IDEMPOTENT_PREFIXES = (
 def _is_idempotent_tool(name: str) -> bool:
     if name.lower().startswith(_IDEMPOTENT_PREFIXES):
         return True
-    raw_extra = os.environ.get("AGENTV_MCP_PROXY_IDEMPOTENT_TOOLS")
+    raw_extra = os.environ.get("MCP_IDEMPOTENT_TOOLS") or os.environ.get(
+        "AGENTV_MCP_PROXY_IDEMPOTENT_TOOLS"
+    )
     if raw_extra:
         try:
             extra = json.loads(raw_extra)
@@ -73,7 +75,9 @@ class MCPClient:
         self.env = env
         effective_env = env if env is not None else os.environ
         self.proxy_url = (
-            effective_env.get("AGENTV_QUALIFICATION_MCP_PROXY_URL")
+            effective_env.get("MCP_ENDPOINT_URL")
+            or effective_env.get("MCP_PROXY_URL")
+            or effective_env.get("AGENTV_QUALIFICATION_MCP_PROXY_URL")
             or effective_env.get("AGENTV_MCP_PROXY_URL")
             or ""
         ).strip() or None
@@ -81,7 +85,9 @@ class MCPClient:
         self.sse_port = None
         self._loop = None
 
-        if self.transport == "sse":
+        if self.proxy_url:
+            self.server_params = None
+        elif self.transport == "sse":
             self.sse_port = find_free_port()
             # Append sse and port arguments to the server process command line
             self.server_args = self.args + ["sse", f"--port={self.sse_port}"]
@@ -131,6 +137,38 @@ class MCPClient:
             self.server_process = None
 
     async def _async_list_tools(self) -> list[dict[str, Any]]:
+        if self.proxy_url:
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {},
+            }
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(self.proxy_url, json=payload)
+            try:
+                body = resp.json()
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"MCP endpoint returned invalid JSON ({resp.status_code})"
+                ) from exc
+            if resp.status_code >= 400 or (isinstance(body, dict) and "error" in body):
+                err = body.get("error") if isinstance(body, dict) else body
+                raise RuntimeError(f"MCP endpoint error ({resp.status_code}): {err}")
+            tools = (
+                body.get("result", {}).get("tools", [])
+                if isinstance(body, dict)
+                else []
+            )
+            return [
+                {
+                    "name": tool["name"],
+                    "description": tool.get("description", ""),
+                    "input_schema": tool.get("input_schema") or tool.get("inputSchema"),
+                }
+                for tool in tools
+                if isinstance(tool, dict) and "name" in tool
+            ]
         if self.transport == "sse":
             url = f"http://localhost:{self.sse_port}/sse"
             async with (
@@ -176,7 +214,11 @@ class MCPClient:
                 "params": {"name": name, "arguments": arguments},
             }
             max_retries = max(
-                0, int(os.environ.get("AGENTV_MCP_PROXY_TRANSIENT_RETRIES", "1"))
+                0,
+                int(
+                    os.environ.get("MCP_TRANSIENT_RETRIES")
+                    or os.environ.get("AGENTV_MCP_PROXY_TRANSIENT_RETRIES", "1")
+                ),
             )
             idempotent = _is_idempotent_tool(name)
             effective_retries = max_retries if idempotent else 0

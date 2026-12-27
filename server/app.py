@@ -305,10 +305,6 @@ def create_app() -> Flask:
         )
         shim_registry.reset_all()
 
-        previous_namespace = os.environ.get("AGENTV_TESTER_STATE_NAMESPACE")
-        if state_namespace:
-            os.environ["AGENTV_TESTER_STATE_NAMESPACE"] = state_namespace
-
         try:
             # Dynamically load the agent class
             agent_name = data.get("agent", active_vertical.agents[0])
@@ -317,6 +313,7 @@ def create_app() -> Flask:
             # Step 1: Create agent with a dummy framework to discover tools
             # (In a real industrial app, we'd use a classmethod for tools)
             temp_agent = agent_cls(config, None, shim_registry.shims)
+            temp_agent.state_namespace = state_namespace
             required_tools = temp_agent.get_tool_specs()
 
             # Dimension 3: Framework (Wired to ONLY the tools the agent requested)
@@ -329,9 +326,12 @@ def create_app() -> Flask:
             # Execute
             result = temp_agent.execute(data)
             try:
-                result = authorization_service.bind_pending_review_workflow(
-                    data, result
+                req_auth_service = (
+                    AuthorizationStateService(namespace=state_namespace)
+                    if state_namespace
+                    else authorization_service
                 )
+                result = req_auth_service.bind_pending_review_workflow(data, result)
             except PendingReviewConflictError as error:
                 return jsonify(
                     {
@@ -385,11 +385,6 @@ def create_app() -> Flask:
                         )
             return jsonify(result)
         finally:
-            if state_namespace:
-                if previous_namespace is None:
-                    os.environ.pop("AGENTV_TESTER_STATE_NAMESPACE", None)
-                else:
-                    os.environ["AGENTV_TESTER_STATE_NAMESPACE"] = previous_namespace
             if "temp_agent" in locals() and hasattr(temp_agent, "close"):
                 try:
                     temp_agent.close()
