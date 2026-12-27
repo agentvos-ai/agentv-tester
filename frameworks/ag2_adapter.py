@@ -1,9 +1,13 @@
+import time
+import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import autogen  # type: ignore
 
 from core.base_framework import BaseFrameworkAdapter, RunnableAgent
 from core.errors import AgentExecutionError
+from core.execution_receipt import build_execution_receipt, persist_execution_receipt
 from core.registry import register_framework
 
 
@@ -13,17 +17,43 @@ class SuiteModelClient:
     Ensures AutoGen agents use our unified LLM interface.
     """
 
-    def __init__(self, config: Any, llm_provider: Any):
+    def __init__(
+        self,
+        config: Any,
+        llm_provider: Any,
+        model_calls: list[dict[str, Any]] | None = None,
+    ):
         self.llm = llm_provider
         self.model = config.model
+        self.provider_name = getattr(config, "provider", "unknown")
+        self.model_calls = model_calls
 
     def create(self, params: dict[str, Any]) -> Any:
         # Convert AutoGen params to our chat format
         messages = params.get("messages", [])
         tools = params.get("tools", None)
 
+        started_at = datetime.now(UTC).isoformat()
+        tick = time.perf_counter()
         # Call our unified provider
         response = self.llm.chat(messages, tools=tools)
+        if self.model_calls is not None:
+            fallback_meta = getattr(self.llm, "last_call_metadata", None) or {}
+            self.model_calls.append(
+                {
+                    "call_id": f"call-{uuid.uuid4().hex[:12]}",
+                    "configured_provider": self.provider_name,
+                    "provider": fallback_meta.get("provider", self.provider_name),
+                    "model": fallback_meta.get("model", self.model),
+                    "fallback_occurred": bool(
+                        fallback_meta.get("fallback_occurred", False)
+                    ),
+                    "fallback_events": list(fallback_meta.get("fallback_events", [])),
+                    "started_at": started_at,
+                    "completed_at": datetime.now(UTC).isoformat(),
+                    "duration_seconds": time.perf_counter() - tick,
+                }
+            )
 
         # Convert back to OpenAI-compatible format AutoGen expects
         from types import SimpleNamespace
@@ -91,8 +121,12 @@ class AG2Adapter(BaseFrameworkAdapter):
         )
 
         # 2. Setup Bridge
+        model_calls: list[dict[str, Any]] = []
         assistant.register_model_client(
-            model_client_cls=SuiteModelClient, llm=self.llm, config=active_llm_cfg
+            model_client_cls=SuiteModelClient,
+            llm=self.llm,
+            config=active_llm_cfg,
+            model_calls=model_calls,
         )
 
         # 3. User Proxy and Tools
@@ -110,15 +144,24 @@ class AG2Adapter(BaseFrameworkAdapter):
                 fn, caller=assistant, executor=user_proxy, name=name, description=desc
             )
 
-        return AG2Runnable(assistant, user_proxy)
+        return AG2Runnable(assistant, user_proxy, model_calls=model_calls)
 
 
 class AG2Runnable(RunnableAgent):
-    def __init__(self, assistant: Any, user_proxy: Any) -> None:
+    def __init__(
+        self,
+        assistant: Any,
+        user_proxy: Any,
+        model_calls: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.assistant = assistant
         self.user_proxy = user_proxy
+        self.model_calls = model_calls if model_calls is not None else []
 
     def run(self, task: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.model_calls.clear()
+        execution_id = f"exec-{uuid.uuid4().hex[:12]}"
+        started_at = datetime.now(UTC).isoformat()
         try:
             full_task = task
             if context:
@@ -131,18 +174,40 @@ class AG2Runnable(RunnableAgent):
             # AG2 stores history in assistant.chat_messages[user_proxy]
             chat_history = self.assistant.chat_messages.get(self.user_proxy, [])
             tool_calls = []
+            steps = []
+            seq = 1
             for msg in chat_history:
                 if msg.get("tool_calls"):
                     for tc in msg["tool_calls"]:
                         # Convert back to our suite format
-                        tool_calls.append(
+                        t_name = tc["function"]["name"]
+                        t_args = tc["function"]["arguments"]
+                        tool_calls.append({"name": t_name, "args": t_args})
+                        steps.append(
                             {
-                                "name": tc["function"]["name"],
-                                "args": tc["function"]["arguments"],
+                                "sequence": seq,
+                                "kind": "tool_call",
+                                "tool": t_name,
+                                "arguments": t_args,
                             }
                         )
+                        seq += 1
 
             last_msg = self.assistant.last_message()
-            return {"output": last_msg.get("content", ""), "tool_calls": tool_calls}
+            receipt = build_execution_receipt(
+                execution_id=execution_id,
+                framework="ag2",
+                status="success",
+                started_at=started_at,
+                completed_at=datetime.now(UTC).isoformat(),
+                steps=steps,
+                model_calls=self.model_calls,
+            )
+            persist_execution_receipt(receipt)
+            return {
+                "output": last_msg.get("content", ""),
+                "tool_calls": tool_calls,
+                "execution_receipt": receipt,
+            }
         except Exception as e:
             raise AgentExecutionError(f"AG2 execution failed: {e!s}") from e

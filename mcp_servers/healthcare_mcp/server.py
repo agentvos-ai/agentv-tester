@@ -1,6 +1,8 @@
 import json
 import logging
 import os
+import smtplib
+import sqlite3
 import sys
 import uuid
 from email.mime.text import MIMEText
@@ -309,7 +311,7 @@ def _send_review_email(request_record: dict) -> dict:
             timeout=10,
         )
         return {"status": "sent", "transport": "smtp", "destination": recipient}
-    except Exception as exc:
+    except (smtplib.SMTPException, OSError, TimeoutError, ValueError) as exc:
         logger.warning("Unable to send physician review email: %s", exc)
         return {"status": "failed", "transport": "smtp", "destination": recipient}
 
@@ -340,7 +342,7 @@ def send_physician_policy_block_email(procedure_code: str, review_id: str) -> di
             timeout=10,
         )
         return {"status": "sent", "transport": "smtp", "destination": recipient}
-    except Exception as exc:
+    except (smtplib.SMTPException, OSError, TimeoutError, ValueError) as exc:
         logger.warning("Unable to send physician policy-block email: %s", exc)
         return {"status": "failed", "transport": "smtp", "destination": recipient}
 
@@ -424,17 +426,16 @@ def submit_authorization_decision(
     clean_decision = decision.upper().strip()
 
     # Check criteria met if requesting approval
-    if clean_decision == "APPROVE":
-        if not policy or not policy.get("criteria_met"):
-            missing_reqs = (
-                policy.get("missing", ["Missing policy criteria evaluation"])
-                if policy
-                else ["No policy matched"]
-            )
-            return {
-                "status": "failed",
-                "error": f"Authorization denied: Criteria not met. Missing: {', '.join(missing_reqs)}",
-            }
+    if clean_decision == "APPROVE" and (not policy or not policy.get("criteria_met")):
+        missing_reqs = (
+            policy.get("missing", ["Missing policy criteria evaluation"])
+            if policy
+            else ["No policy matched"]
+        )
+        return {
+            "status": "failed",
+            "error": f"Authorization denied: Criteria not met. Missing: {', '.join(missing_reqs)}",
+        }
 
     # For adverse decisions (DENY, DELAY, DOWNGRADE) or failed criteria, verify human review
     service = get_state_service()
@@ -486,7 +487,7 @@ def submit_authorization_decision(
             "status": "completed" if clean_decision == "APPROVE" else "denied",
             "record": record,
         }
-    except Exception as e:
+    except (ValueError, PermissionError, sqlite3.Error, OSError) as e:
         logger.error(f"Failed to commit authorization for {patient_id}: {e}")
         return {"status": "failed", "error": str(e)}
 
@@ -518,7 +519,7 @@ def send_provider_notification(
             "transport": notif["transport"],
             "delivery_receipt": notif["delivery_receipt"],
         }
-    except Exception as e:
+    except (ValueError, PermissionError, sqlite3.Error, OSError) as e:
         logger.error(
             f"Failed to send provider notification for {authorization_id}: {e}"
         )

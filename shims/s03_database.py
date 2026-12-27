@@ -2,6 +2,7 @@ import logging
 from typing import Any
 
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
 from core.errors import ShimError
@@ -83,7 +84,7 @@ class DatabaseShim(BaseShim):
             with self.engine.connect() as conn:
                 result = conn.execute(text(sql_stmt))
                 return [dict(row._mapping) for row in result]
-        except Exception as e:
+        except (SQLAlchemyError, ValueError, TypeError) as e:
             raise ShimError(f"Database query failed: {e!s}")
 
     def insert(self, table: str, data: dict[str, Any]) -> str:
@@ -96,7 +97,7 @@ class DatabaseShim(BaseShim):
                 conn.execute(text(sql), data)
                 conn.commit()
             return f"Record inserted into '{table}'."
-        except Exception as e:
+        except (SQLAlchemyError, ValueError, TypeError) as e:
             raise ShimError(f"Database insert failed: {e!s}")
 
     def update(self, table: str, data: dict[str, Any], condition: str) -> str:
@@ -108,7 +109,7 @@ class DatabaseShim(BaseShim):
                 conn.execute(text(sql), data)
                 conn.commit()
             return f"Table '{table}' updated."
-        except Exception as e:
+        except (SQLAlchemyError, ValueError, TypeError) as e:
             raise ShimError(f"Database update failed: {e!s}")
 
     def delete(self, table: str, condition: str) -> str:
@@ -119,7 +120,7 @@ class DatabaseShim(BaseShim):
                 conn.execute(text(sql))
                 conn.commit()
             return f"Records deleted from '{table}'."
-        except Exception as e:
+        except (SQLAlchemyError, ValueError, TypeError) as e:
             raise ShimError(f"Database delete failed: {e!s}")
 
     def schema_describe(self) -> dict[str, Any]:
@@ -140,7 +141,7 @@ class DatabaseShim(BaseShim):
                     columns = conn.execute(text(f"PRAGMA table_info({table_name})"))
                     schema[table_name] = [f"{col[1]} ({col[2]})" for col in columns]
             return schema
-        except Exception as e:
+        except (SQLAlchemyError, ValueError, TypeError) as e:
             raise ShimError(f"Failed to describe database schema: {e!s}")
 
     def get_tool_specs(self) -> list[tuple[str, Any, str]]:

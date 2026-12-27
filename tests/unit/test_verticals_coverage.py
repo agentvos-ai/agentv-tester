@@ -5,7 +5,7 @@ from core.registry import get_agent_class
 
 
 def test_all_vertical_agents_coverage():
-    verticals = {
+    vertical_agents = {
         "fintech": [
             "fraud_detection_agent",
             "loan_underwriting_agent",
@@ -68,7 +68,7 @@ def test_all_vertical_agents_coverage():
     for s in mock_shims.values():
         s.get_tool_specs.return_value = [("tool", lambda x: x, "desc")]
 
-    for agents in verticals.values():
+    for agents in vertical_agents.values():
         for agent_name in agents:
             agent_cls = get_agent_class(agent_name)
             agent = agent_cls(mock_config, mock_framework, mock_shims)

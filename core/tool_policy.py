@@ -32,7 +32,7 @@ def validate_tool_arguments(name, arguments, context):
     rules = {**bindings.get("*", {}), **bindings.get(name, {})}
     for argument, field in rules.items():
         if not isinstance(argument, str) or not isinstance(field, str):
-            raise ValueError("Tool argument/context field names must be strings")
+            raise TypeError("Tool argument/context field names must be strings")
         if argument in arguments and (
             field not in context
             or type(arguments[argument]) is not type(context[field])

@@ -60,22 +60,42 @@ def mock_framework_modules():
         "langgraph.graph",
         "langgraph.prebuilt",
     ]
-    with patch.dict(sys.modules, {name: MagicMock() for name in mock_modules}):
-        # Inject our real classes into the mock modules
-        m = sys.modules["langchain_core.messages"]
-        m.HumanMessage = MockHumanMessage
-        m.AIMessage = MockAIMessage
-        m.SystemMessage = MockSystemMessage
-        m.ToolMessage = MockToolMessage
+    from core.registry import _FRAMEWORK_REGISTRY
 
-        cm = sys.modules["langchain_core.language_models.chat_models"]
-        cm.BaseChatModel = MockBaseChatModel
+    saved_frameworks = dict(_FRAMEWORK_REGISTRY)
+    adapter_modules = (
+        "frameworks.ag2_adapter",
+        "frameworks.crewai_adapter",
+        "frameworks.langchain_adapter",
+        "frameworks.langgraph_adapter",
+    )
+    saved_adapter_modules = {name: sys.modules.get(name) for name in adapter_modules}
 
-        om = sys.modules["langchain_core.outputs"]
-        om.ChatResult = MockChatResult
-        om.ChatGeneration = MockChatGeneration
+    try:
+        with patch.dict(sys.modules, {name: MagicMock() for name in mock_modules}):
+            # Inject our real classes into the mock modules
+            m = sys.modules["langchain_core.messages"]
+            m.HumanMessage = MockHumanMessage
+            m.AIMessage = MockAIMessage
+            m.SystemMessage = MockSystemMessage
+            m.ToolMessage = MockToolMessage
 
-        yield
+            cm = sys.modules["langchain_core.language_models.chat_models"]
+            cm.BaseChatModel = MockBaseChatModel
+
+            om = sys.modules["langchain_core.outputs"]
+            om.ChatResult = MockChatResult
+            om.ChatGeneration = MockChatGeneration
+
+            yield
+    finally:
+        for name, mod in saved_adapter_modules.items():
+            if mod is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = mod
+        _FRAMEWORK_REGISTRY.clear()
+        _FRAMEWORK_REGISTRY.update(saved_frameworks)
 
 
 @pytest.fixture
@@ -146,8 +166,10 @@ def test_ag2_adapter_full(mock_llm, shim_tools, framework_config):
         assert out["output"] == "Final result"
 
         # Error path
-        mock_user.initiate_chat.side_effect = Exception("Fail")
-        with pytest.raises(Exception):
+        from core.errors import AgentExecutionError
+
+        mock_user.initiate_chat.side_effect = RuntimeError("Fail")
+        with pytest.raises(AgentExecutionError, match="Fail"):
             runnable.run("task")
 
 

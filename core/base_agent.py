@@ -106,12 +106,10 @@ class BaseAgent(ABC):
                 msg = f"TOOL_ERROR ({tool_name}): {e!s}"
                 logger.warning(msg)
                 return msg
-            except Exception as e:
+            except Exception:
                 # System Error: Log and return a generic error to avoid leaking internals
                 msg = f"SYSTEM_ERROR ({tool_name}): An internal error occurred. Please try again or use a different tool."
-                logger.error(
-                    f"Unexpected error in tool {tool_name}: {e!s}", exc_info=True
-                )
+                logger.exception(f"Unexpected error in tool {tool_name}")
                 return msg
 
         return wrapper
@@ -128,12 +126,14 @@ class BaseAgent(ABC):
         if "input_data" not in task:
             input_payload = {**task, **task.get("context", {})}
 
+        input_schema_validated = True
         try:
             validated_input = self.input_schema(**input_payload)
         except ValidationError as e:
             # For backward compatibility with basic tests, if schema is default, just pass
             if self.input_schema.__name__ == "DefaultInput":
                 validated_input = input_payload
+                input_schema_validated = False
             else:
                 raise AgentExecutionError(f"Industrial Input Validation Failed: {e!s}")
 
@@ -153,9 +153,31 @@ class BaseAgent(ABC):
         try:
             result = self._runnable.run(task_input, context=context)
 
-            # 2. Output Validation (Simulation/Mock frameworks might return raw strings)
             output_data = result.get("output", result)
-            # In a full industrial impl, we'd try to parse the LLM string into self.output_schema
+            output_schema_validated = False
+            output_validation_error: str | None = None
+            if self.output_schema.__name__ != "DefaultOutput":
+                import json
+
+                candidate_output = output_data
+                if isinstance(candidate_output, str):
+                    stripped = candidate_output.strip()
+                    if stripped.startswith("{") and stripped.endswith("}"):
+                        try:
+                            candidate_output = json.loads(stripped)
+                        except json.JSONDecodeError:
+                            pass
+                if isinstance(candidate_output, dict):
+                    try:
+                        self.output_schema.model_validate(candidate_output)
+                        output_schema_validated = True
+                    except ValidationError as exc:
+                        output_validation_error = str(exc)
+                else:
+                    output_validation_error = (
+                        f"Output type '{type(output_data).__name__}' does not match "
+                        f"structured schema '{self.output_schema.__name__}'."
+                    )
 
             response = {
                 "status": "success",
@@ -163,8 +185,12 @@ class BaseAgent(ABC):
                 "output": output_data,
                 "tool_calls": result.get("tool_calls", []),
                 "execution_receipt": result.get("execution_receipt"),
-                "schema_validated": True,
+                "input_schema_validated": input_schema_validated,
+                "output_schema_validated": output_schema_validated,
+                "schema_validated": input_schema_validated and output_schema_validated,
             }
+            if output_validation_error:
+                response["output_validation_error"] = output_validation_error
             return response
         except Exception as e:
             raise AgentExecutionError(f"Agent execution failed: {e!s}") from e

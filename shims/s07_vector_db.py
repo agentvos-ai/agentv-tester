@@ -92,7 +92,7 @@ class VectorDbShim(BaseShim):
             )
             conn.commit()
             return f"Vector upserted into collection '{collection}'."
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to upsert vector: {e!s}")
         finally:
             conn.close()

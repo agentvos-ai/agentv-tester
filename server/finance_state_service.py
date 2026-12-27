@@ -12,7 +12,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, request
+
+from core.action_authority import OPERATOR_RESET_PERMISSION, authorize_operator_action
 
 DEFAULT_DB_REL = Path(".agent_workspace") / "db" / "finance_state.sqlite"
 
@@ -152,6 +154,12 @@ def create_finance_state_blueprint(
 
     @bp.post("/reset")
     def reset():
+        try:
+            authorize_operator_action(
+                request.headers.get("Authorization"), OPERATOR_RESET_PERMISSION
+            )
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         return jsonify({"status": "reset", "snapshot": service.reset_state()}), 200
 
     @bp.get("/state")

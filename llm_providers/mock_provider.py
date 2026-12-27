@@ -62,8 +62,8 @@ class MockLLMProvider(BaseLLMProvider):
                         act = parsed.get("action")
                         if act and act not in ("Final Answer", "final answer"):
                             called_tools.append(act)
-                    except Exception:
-                        pass
+                    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                        logger.debug("Skipping non-JSON action block: %s", exc)
             for line in content.splitlines():
                 stripped = line.strip()
                 if stripped.startswith("Action:") and not stripped.startswith(

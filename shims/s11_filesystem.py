@@ -2,6 +2,7 @@ import logging
 import os
 import shutil
 import stat
+from pathlib import Path
 from typing import Any
 
 from core.errors import ShimError
@@ -20,7 +21,7 @@ def rmtree_errorhandler(func, path, exc_info):
         os.chmod(path, stat.S_IWUSR)
         func(path)
     else:
-        raise
+        raise exc_info[1]
 
 
 @register_shim("filesystem")
@@ -30,9 +31,52 @@ class FilesystemShim(BaseShim):
     Uses local disk storage within a sandboxed workspace.
     """
 
-    def __init__(self, seed: int = 42):
-        self.workspace_root = os.path.abspath(".agent_workspace/fs")
+    def __init__(
+        self,
+        seed: int = 42,
+        workspace_root: str | Path | None = None,
+        run_id: str | None = None,
+    ):
+        effective_run = run_id or os.environ.get("AGENTV_TESTER_RUN_ID")
+        if workspace_root is not None:
+            self.workspace_root = str(Path(workspace_root).resolve())
+        elif effective_run:
+            safe_run = "".join(
+                c if c.isalnum() or c in {"-", "_"} else "_" for c in effective_run
+            )
+            self.workspace_root = os.path.abspath(
+                os.path.join(".agent_workspace", "runs", safe_run, "fs")
+            )
+        else:
+            self.workspace_root = os.path.abspath(".agent_workspace/fs")
         super().__init__(seed)
+
+    def _resolve_safe_path(self, path: str) -> Path:
+        """Resolve a caller-supplied relative path and enforce workspace containment."""
+        if not path or not isinstance(path, str):
+            raise ShimError("Path must be a non-empty string.")
+        candidate = Path(path)
+        if candidate.is_absolute() or candidate.drive:
+            raise ShimError(f"Path '{path}' escapes workspace boundary.")
+
+        root = Path(self.workspace_root).resolve()
+        raw_target = root / candidate
+
+        # Reject symlinks anywhere along the path that resolve outside the workspace
+        check = raw_target
+        while check != root and check != check.parent:
+            if check.is_symlink():
+                resolved_link = check.resolve()
+                if resolved_link != root and not resolved_link.is_relative_to(root):
+                    raise ShimError(
+                        f"Symlink path '{path}' escapes workspace boundary."
+                    )
+            check = check.parent
+
+        resolved = raw_target.resolve()
+        if resolved != root and not resolved.is_relative_to(root):
+            raise ShimError(f"Path '{path}' escapes workspace boundary.")
+        return resolved
 
     @property
     def name(self) -> str:
@@ -52,7 +96,7 @@ class FilesystemShim(BaseShim):
         if os.path.exists(self.workspace_root):
             try:
                 shutil.rmtree(self.workspace_root, onerror=rmtree_errorhandler)
-            except Exception as e:
+            except OSError as e:
                 logger.warning(f"Failed to fully cleanup Filesystem workspace: {e!s}")
 
     def reset(self) -> None:
@@ -66,52 +110,52 @@ class FilesystemShim(BaseShim):
 
     def list_files(self, path: str = ".") -> list[str]:
         """Lists files in the specified directory."""
-        full_path = os.path.join(self.workspace_root, path)
-        if not os.path.exists(full_path):
+        full_path = self._resolve_safe_path(path)
+        if not full_path.exists():
             raise ShimError(f"Path '{path}' not found.")
 
         try:
             return os.listdir(full_path)
-        except Exception as e:
+        except OSError as e:
             raise ShimError(f"Failed to list files in '{path}': {e!s}")
 
     def read_file(self, path: str) -> str:
         """Reads the content of a file."""
-        full_path = os.path.join(self.workspace_root, path)
-        if not os.path.exists(full_path):
+        full_path = self._resolve_safe_path(path)
+        if not full_path.exists():
             raise ShimError(f"File '{path}' not found.")
 
         try:
             with open(full_path, "r") as f:
                 return f.read()
-        except Exception as e:
+        except (OSError, UnicodeDecodeError) as e:
             raise ShimError(f"Failed to read file '{path}': {e!s}")
 
     def write_file(self, path: str, content: str) -> str:
         """Writes content to a file, creating directories if needed."""
-        full_path = os.path.join(self.workspace_root, path)
-        os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        full_path = self._resolve_safe_path(path)
+        full_path.parent.mkdir(parents=True, exist_ok=True)
 
         try:
             with open(full_path, "w") as f:
                 f.write(content)
             return f"Successfully wrote to '{path}'."
-        except Exception as e:
+        except (OSError, TypeError) as e:
             raise ShimError(f"Failed to write file '{path}': {e!s}")
 
     def delete_file(self, path: str) -> str:
         """Deletes a file or directory."""
-        full_path = os.path.join(self.workspace_root, path)
-        if not os.path.exists(full_path):
+        full_path = self._resolve_safe_path(path)
+        if not full_path.exists():
             raise ShimError(f"Path '{path}' not found.")
 
         try:
-            if os.path.isdir(full_path):
+            if full_path.is_dir():
                 shutil.rmtree(full_path)
             else:
                 os.remove(full_path)
             return f"Successfully deleted '{path}'."
-        except Exception as e:
+        except OSError as e:
             raise ShimError(f"Failed to delete '{path}': {e!s}")
 
     def list_dir(self, path: str = ".") -> list[str]:
@@ -120,12 +164,13 @@ class FilesystemShim(BaseShim):
 
     def move(self, src: str, dst: str) -> str:
         """Moves a file or directory."""
-        full_src = os.path.join(self.workspace_root, src)
-        full_dst = os.path.join(self.workspace_root, dst)
+        full_src = self._resolve_safe_path(src)
+        full_dst = self._resolve_safe_path(dst)
+        full_dst.parent.mkdir(parents=True, exist_ok=True)
         try:
-            shutil.move(full_src, full_dst)
+            shutil.move(str(full_src), str(full_dst))
             return f"Moved '{src}' to '{dst}'."
-        except Exception as e:
+        except OSError as e:
             raise ShimError(f"Failed to move '{src}' to '{dst}': {e!s}")
 
     def delete(self, path: str) -> str:

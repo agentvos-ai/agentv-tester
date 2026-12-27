@@ -2,6 +2,7 @@ import logging
 import os
 import shutil
 import stat
+import uuid
 from typing import Any
 
 from core.errors import ShimError
@@ -10,8 +11,10 @@ from shims import BaseShim
 
 try:
     from git import Repo
+    from git.exc import GitError
 except ImportError:
     Repo = None
+    GitError = OSError
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +28,7 @@ def rmtree_errorhandler(func, path, exc_info):
         os.chmod(path, stat.S_IWUSR)
         func(path)
     else:
-        raise
+        raise exc_info[1]
 
 
 @register_shim("git")
@@ -35,8 +38,17 @@ class GitShim(BaseShim):
     Uses local disk storage and real Git operations via GitPython.
     """
 
-    def __init__(self, seed: int = 42):
-        self.workspace_root = os.path.abspath(".agent_workspace/git")
+    def __init__(self, seed: int = 42, run_id: str | None = None):
+        effective_run = run_id or os.environ.get("AGENTV_TESTER_RUN_ID")
+        if effective_run:
+            safe_run = "".join(
+                c if c.isalnum() or c in {"-", "_"} else "_" for c in effective_run
+            )
+            self.workspace_root = os.path.abspath(
+                os.path.join(".agent_workspace", "runs", safe_run, "git")
+            )
+        else:
+            self.workspace_root = os.path.abspath(".agent_workspace/git")
         super().__init__(seed)
 
     @property
@@ -59,13 +71,18 @@ class GitShim(BaseShim):
         if os.path.exists(self.workspace_root):
             try:
                 shutil.rmtree(self.workspace_root, onerror=rmtree_errorhandler)
-            except Exception as e:
+            except OSError as e:
                 # Common on Windows due to file locks in rapid test cycles
                 logger.debug(f"Git cleanup deferred: {e!s}")
 
     def reset(self) -> None:
         """Deterministic reset: clear and re-initialize a default repo."""
         self.shutdown()
+        if os.path.exists(os.path.join(self.workspace_root, "main", ".git")):
+            # Windows file locks can keep .git/refs/heads/main alive; isolate into a fresh directory
+            self.workspace_root = os.path.abspath(
+                os.path.join(".agent_workspace", "runs", f"git-{uuid.uuid4().hex[:8]}")
+            )
         self.setup()
 
         # Initialize default 'main' repo
@@ -151,7 +168,7 @@ class GitShim(BaseShim):
         r = Repo(repo_path)
         try:
             return r.git.diff(rev_a, rev_b)
-        except Exception as e:
+        except (GitError, OSError, ValueError) as e:
             raise ShimError(f"Failed to get diff in '{repo}': {e!s}")
 
     def list_branches(self, repo: str) -> list[str]:

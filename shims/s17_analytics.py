@@ -104,7 +104,7 @@ class AnalyticsShim(BaseShim):
             )
             conn.commit()
             return f"Report '{title}' generated successfully."
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to create report: {e!s}")
         finally:
             conn.close()

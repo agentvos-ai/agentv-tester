@@ -74,7 +74,7 @@ class CalendarShim(BaseShim):
             )
             conn.commit()
             return f"Event '{title}' scheduled from {start} to {end}."
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to create event: {e!s}")
         finally:
             conn.close()

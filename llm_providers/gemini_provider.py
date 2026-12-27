@@ -61,15 +61,16 @@ class GeminiProvider(BaseLLMProvider):
                 return self._normalize_response(response)
             except Exception as e:
                 err_str = str(e)
-                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    if attempt < max_retries - 1:
-                        sys.stderr.write(
-                            f"\n[Gemini] 429 Rate Limit hit. Retrying in {retry_delay}s... (Attempt {attempt + 1}/{max_retries})\n"
-                        )
-                        sys.stderr.flush()
-                        time.sleep(retry_delay)
-                        retry_delay += 10
-                        continue
+                if (
+                    "429" in err_str or "RESOURCE_EXHAUSTED" in err_str
+                ) and attempt < max_retries - 1:
+                    sys.stderr.write(
+                        f"\n[Gemini] 429 Rate Limit hit. Retrying in {retry_delay}s... (Attempt {attempt + 1}/{max_retries})\n"
+                    )
+                    sys.stderr.flush()
+                    time.sleep(retry_delay)
+                    retry_delay += 10
+                    continue
                 raise LLMProviderError(f"Gemini chat failed: {e!s}") from e
 
     def stream(

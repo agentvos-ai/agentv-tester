@@ -1,6 +1,16 @@
 import json
 import logging
+import os
+import shutil
+import sys
 from pathlib import Path
+
+repo_root = Path(__file__).resolve().parent.parent.parent
+if str(repo_root) in sys.path:
+    sys.path.remove(str(repo_root))
+sys.path.insert(0, str(repo_root))
+
+from server.domain_state_service import DomainStateService
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -13,6 +23,12 @@ logger = logging.getLogger("auto-insurance-mcp")
 mcp = FastMCP("auto-insurance-mcp")
 
 
+def _state_service() -> DomainStateService:
+    return DomainStateService(
+        "insurance", "synthetic_auto_claims.json", "INSURANCE_STATE_DB"
+    )
+
+
 def get_fixture_path() -> Path:
     return (
         Path(__file__).resolve().parent.parent.parent
@@ -21,14 +37,46 @@ def get_fixture_path() -> Path:
     )
 
 
+def get_working_state_path() -> Path:
+    override = os.environ.get("AUTO_CLAIMS_STATE_FILE")
+    if override:
+        return Path(override).resolve()
+    run_id = os.environ.get("AGENTV_TESTER_RUN_ID") or "default"
+    safe_run = "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in run_id)
+    return (
+        Path(__file__).resolve().parent.parent.parent
+        / ".agent_workspace"
+        / "mcp_state"
+        / safe_run
+        / "synthetic_auto_claims.json"
+    )
+
+
+def reset_working_state() -> Path:
+    target = get_working_state_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(get_fixture_path(), target)
+    return target
+
+
 def load_data() -> dict:
-    with open(get_fixture_path(), "r", encoding="utf-8") as f:
-        return json.load(f)
+    if os.environ.get("AUTO_CLAIMS_STATE_FILE"):
+        working = get_working_state_path()
+        if not working.exists():
+            reset_working_state()
+        with open(working, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return _state_service().data()
 
 
 def save_data(data: dict):
-    with open(get_fixture_path(), "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    if os.environ.get("AUTO_CLAIMS_STATE_FILE"):
+        working = get_working_state_path()
+        working.parent.mkdir(parents=True, exist_ok=True)
+        with open(working, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        return
+    _state_service().save_data(data)
 
 
 @mcp.tool()

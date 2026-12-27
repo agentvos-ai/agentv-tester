@@ -44,7 +44,7 @@ def _schema_to_pydantic_model(
     model_name = "".join(part.capitalize() for part in name.split("_")) + "Input"
     try:
         return create_model(model_name, **field_defs)
-    except Exception as e:
+    except (TypeError, ValueError, RuntimeError) as e:
         logger.warning(f"Could not create Pydantic model for {name}: {e}")
         return None
 
@@ -145,7 +145,7 @@ class BaseMCPAgent(BaseAgent):
                     text_parts = [part.text for part in result if hasattr(part, "text")]
                     return "\n".join(text_parts) if text_parts else str(result)
                 return str(result)
-            except Exception as e:
+            except (RuntimeError, ValueError, TypeError, OSError, TimeoutError) as e:
                 logger.error(f"Error during MCP tool call '{tool_name}': {e}")
                 return f"TOOL_ERROR: {e!s}"
 
@@ -167,7 +167,7 @@ class BaseMCPAgent(BaseAgent):
                     )
                     params.append(param)
                 mcp_tool_wrapper.__signature__ = inspect.Signature(params)
-            except Exception as e:
+            except (TypeError, ValueError) as e:
                 logger.warning(f"Could not build signature for {tool_name}: {e}")
 
         return mcp_tool_wrapper

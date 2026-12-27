@@ -102,35 +102,39 @@ class MCPClient:
     async def _async_list_tools(self) -> list[dict[str, Any]]:
         if self.transport == "sse":
             url = f"http://localhost:{self.sse_port}/sse"
-            async with sse_client(url) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    response = await session.list_tools()
-                    return [
-                        {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "input_schema": getattr(
-                                tool, "input_schema", getattr(tool, "inputSchema", None)
-                            ),
-                        }
-                        for tool in response.tools
-                    ]
+            async with (
+                sse_client(url) as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                response = await session.list_tools()
+                return [
+                    {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": getattr(
+                            tool, "input_schema", getattr(tool, "inputSchema", None)
+                        ),
+                    }
+                    for tool in response.tools
+                ]
         else:
-            async with stdio_client(self.server_params) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    response = await session.list_tools()
-                    return [
-                        {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "input_schema": getattr(
-                                tool, "input_schema", getattr(tool, "inputSchema", None)
-                            ),
-                        }
-                        for tool in response.tools
-                    ]
+            async with (
+                stdio_client(self.server_params) as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                response = await session.list_tools()
+                return [
+                    {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": getattr(
+                            tool, "input_schema", getattr(tool, "inputSchema", None)
+                        ),
+                    }
+                    for tool in response.tools
+                ]
 
     async def _async_call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         if self.proxy_url:
@@ -194,17 +198,21 @@ class MCPClient:
             return result
         if self.transport == "sse":
             url = f"http://localhost:{self.sse_port}/sse"
-            async with sse_client(url) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    response = await session.call_tool(name, arguments)
-                    return response.content
+            async with (
+                sse_client(url) as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                response = await session.call_tool(name, arguments)
+                return response.content
         else:
-            async with stdio_client(self.server_params) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    response = await session.call_tool(name, arguments)
-                    return response.content
+            async with (
+                stdio_client(self.server_params) as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                response = await session.call_tool(name, arguments)
+                return response.content
 
     @staticmethod
     def _run(coroutine):

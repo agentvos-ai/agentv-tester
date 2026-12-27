@@ -37,7 +37,7 @@ def test_fallback_provider(mock_config):
 
     # Test primary failure (manual mock)
     def fail_chat(*args, **kwargs):
-        raise Exception("Primary failed")
+        raise RuntimeError("Primary failed")
 
     p1.chat = fail_chat
 
@@ -56,7 +56,7 @@ def test_fallback_provider_stream(mock_config):
 
     # Test fallback on stream error
     def fail_stream(*args, **kwargs):
-        raise Exception("Stream failed")
+        raise RuntimeError("Stream failed")
         yield {}  # make it a generator
 
     p1.stream = fail_stream
@@ -68,10 +68,10 @@ def test_fallback_provider_stream(mock_config):
 def test_fallback_provider_failures():
     class FailingProvider(BaseLLMProvider):
         def chat(self, *args, **kwargs):
-            raise Exception("Fail")
+            raise RuntimeError("Fail")
 
         def stream(self, *args, **kwargs):
-            raise Exception("Fail")
+            raise RuntimeError("Fail")
 
         @property
         def supports_tool_calling(self):

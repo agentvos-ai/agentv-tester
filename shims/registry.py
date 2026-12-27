@@ -1,3 +1,4 @@
+import inspect
 from typing import Any
 
 from core.component_loader import ensure_shim
@@ -8,8 +9,11 @@ from shims import BaseShim
 class ShimRegistry:
     """Manages active shims with hot-swap support."""
 
-    def __init__(self, enabled_shims: list[str], seed: int = 42):
+    def __init__(
+        self, enabled_shims: list[str], seed: int = 42, run_id: str | None = None
+    ):
         self._seed = seed
+        self._run_id = run_id
         self._enabled_names = enabled_shims
         self.shims: dict[str, BaseShim] = {}
         self.initialize_shims()
@@ -19,7 +23,13 @@ class ShimRegistry:
         for name in self._enabled_names:
             ensure_shim(name)
             shim_cls = get_shim_class(name)
-            instance = shim_cls(seed=self._seed)
+            kwargs: dict[str, Any] = {"seed": self._seed}
+            if (
+                self._run_id is not None
+                and "run_id" in inspect.signature(shim_cls.__init__).parameters
+            ):
+                kwargs["run_id"] = self._run_id
+            instance = shim_cls(**kwargs)
             instance.setup()
             self.shims[name] = instance
 

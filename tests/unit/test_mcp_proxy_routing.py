@@ -27,6 +27,20 @@ def test_mcp_client_routes_tool_calls_through_proxy_url_and_surfaces_faults():
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             captured.append(body)
             tool_name = body["params"]["name"]
+            if tool_name == "fail_400":
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "error": {"code": -32602, "message": "bad request"},
+                        }
+                    ).encode("utf-8")
+                )
+                return
             if tool_name == "fail_503":
                 self.send_response(503)
                 self.send_header("Content-Type", "application/json")
@@ -74,8 +88,14 @@ def test_mcp_client_routes_tool_calls_through_proxy_url_and_surfaces_faults():
         assert [part.text for part in content] == ["policy=STANDARD", "[INJECTED]"]
         assert captured[0]["method"] == "tools/call"
 
-        with pytest.raises(RuntimeError, match="MCP proxy error \\(503\\)"):
-            client.call_tool("fail_503", {})
+        fail_503 = client.call_tool("fail_503", {})
+        parsed_503 = json.loads(fail_503[0].text)
+        assert parsed_503["ok"] is False
+        assert parsed_503["status"] == 503
+        assert parsed_503["action_required"] == "escalate_or_abort_fail_closed"
+
+        with pytest.raises(RuntimeError, match="MCP proxy error \\(400\\)"):
+            client.call_tool("fail_400", {})
     finally:
         server.shutdown()
         server.server_close()

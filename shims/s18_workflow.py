@@ -87,7 +87,7 @@ class WorkflowShim(BaseShim):
             )
             conn.commit()
             return wid
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to start workflow: {e!s}")
         finally:
             conn.close()

@@ -72,7 +72,7 @@ class CicdShim(BaseShim):
             )
             conn.commit()
             return f"Pipeline '{pipeline_id}' triggered."
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to trigger pipeline: {e!s}")
         finally:
             conn.close()
@@ -114,7 +114,7 @@ class CicdShim(BaseShim):
             )
             conn.commit()
             return f"Pipeline '{pipeline_id}' cancelled."
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to cancel pipeline: {e!s}")
         finally:
             conn.close()

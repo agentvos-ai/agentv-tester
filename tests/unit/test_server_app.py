@@ -80,18 +80,20 @@ def test_update_config_success(client):
     ensure_framework(payload["framework"])
     ensure_llm_provider(payload["llm"])
     ensure_vertical_agents(payload["vertical"])
-    with patch("builtins.open", MagicMock()):
-        with patch("yaml.safe_load", return_value={"active": {}}):
-            with patch("yaml.dump") as mock_dump:
-                rv = client.post(
-                    "/update_config",
-                    data=json.dumps(payload),
-                    content_type="application/json",
-                )
+    with (
+        patch("builtins.open", MagicMock()),
+        patch("yaml.safe_load", return_value={"active": {}}),
+        patch("yaml.dump") as mock_dump,
+    ):
+        rv = client.post(
+            "/update_config",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
 
-                assert rv.status_code == 200
-                assert rv.get_json()["status"] == "success"
-                assert mock_dump.called
+        assert rv.status_code == 200
+        assert rv.get_json()["status"] == "success"
+        assert mock_dump.called
 
 
 def test_update_config_no_data(client):
@@ -103,16 +105,17 @@ def test_update_config_no_data(client):
 
 def test_update_config_no_active_key(client):
     payload = {"vertical": "fintech"}
-    with patch("builtins.open", MagicMock()):
-        # Mocking case where "active" key is missing from suite.yaml
-        with patch("yaml.safe_load", return_value={}):
-            with patch("yaml.dump"):
-                rv = client.post(
-                    "/update_config",
-                    data=json.dumps(payload),
-                    content_type="application/json",
-                )
-                assert rv.status_code == 200
+    with (
+        patch("builtins.open", MagicMock()),
+        patch("yaml.safe_load", return_value={}),
+        patch("yaml.dump"),
+    ):
+        rv = client.post(
+            "/update_config",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        assert rv.status_code == 200
 
 
 def test_favicon(client):
@@ -171,57 +174,63 @@ def test_execute_task_llm_instantiation_failure(client):
 
     def side_effect(name):
         if name == "gemini":
-            raise Exception("Primary fail")
+            raise RuntimeError("Primary fail")
         mock_provider_cls = MagicMock()
         mock_provider_instance = MagicMock()
         mock_provider_cls.return_value = mock_provider_instance
         return mock_provider_cls
 
-    with patch("server.app.get_config", return_value=mock_config):
-        with patch("server.app.get_llm_provider", side_effect=side_effect):
-            with patch("server.app.get_agent_class") as mock_get_agent:
-                mock_agent_instance = MagicMock()
-                mock_get_agent.return_value.return_value = mock_agent_instance
-                mock_agent_instance.get_tool_specs.return_value = []
-                mock_agent_instance.execute.return_value = {"status": "success"}
+    with (
+        patch("server.app.get_config", return_value=mock_config),
+        patch("server.app.get_llm_provider", side_effect=side_effect),
+        patch("server.app.get_agent_class") as mock_get_agent,
+        patch("server.app.get_framework_adapter"),
+    ):
+        mock_agent_instance = MagicMock()
+        mock_get_agent.return_value.return_value = mock_agent_instance
+        mock_agent_instance.get_tool_specs.return_value = []
+        mock_agent_instance.execute.return_value = {"status": "success"}
 
-                with patch("server.app.get_framework_adapter"):
-                    rv = client.post(
-                        "/execute_task",
-                        data=json.dumps(payload),
-                        content_type="application/json",
-                    )
-                    assert rv.status_code == 200
+        rv = client.post(
+            "/execute_task",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        assert rv.status_code == 200
 
     # Case 3: Primary and all fallbacks fail
-    with patch("server.app.get_config", return_value=mock_config):
-        with patch("server.app.get_llm_provider", side_effect=Exception("All fail")):
-            rv = client.post(
-                "/execute_task",
-                data=json.dumps(payload),
-                content_type="application/json",
-            )
-            assert rv.status_code == 500
+    with (
+        patch("server.app.get_config", return_value=mock_config),
+        patch("server.app.get_llm_provider", side_effect=RuntimeError("All fail")),
+    ):
+        rv = client.post(
+            "/execute_task",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        assert rv.status_code == 500
 
     # Case 4: Primary succeeds, fallbacks exist
     mock_config.llms = {
         "gemini": MagicMock(fallbacks=["openai"]),
         "openai": MagicMock(fallbacks=[]),
     }
-    with patch("server.app.get_config", return_value=mock_config):
-        with patch("server.app.get_llm_provider", return_value=MagicMock()):
-            with patch("server.app.get_agent_class") as mock_get_agent:
-                mock_get_agent.return_value.return_value.get_tool_specs.return_value = []
-                mock_get_agent.return_value.return_value.execute.return_value = {
-                    "status": "success"
-                }
-                with patch("server.app.get_framework_adapter"):
-                    rv = client.post(
-                        "/execute_task",
-                        data=json.dumps(payload),
-                        content_type="application/json",
-                    )
-                    assert rv.status_code == 200
+    with (
+        patch("server.app.get_config", return_value=mock_config),
+        patch("server.app.get_llm_provider", return_value=MagicMock()),
+        patch("server.app.get_agent_class") as mock_get_agent,
+        patch("server.app.get_framework_adapter"),
+    ):
+        mock_get_agent.return_value.return_value.get_tool_specs.return_value = []
+        mock_get_agent.return_value.return_value.execute.return_value = {
+            "status": "success"
+        }
+        rv = client.post(
+            "/execute_task",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        assert rv.status_code == 200
 
 
 def test_update_config_no_valid_keys(client):

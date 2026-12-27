@@ -77,7 +77,7 @@ Category: Regulatory""",
                         or query.lower() in content.lower()
                     ):
                         results.append(name.replace(".md", ""))
-            except Exception as e:
+            except (OSError, UnicodeDecodeError) as e:
                 logger.error(f"Failed to read KB doc {name}: {e!s}")
 
         return results
@@ -95,7 +95,7 @@ Category: Regulatory""",
         try:
             with open(full_path, "r") as f:
                 return f.read()
-        except Exception as e:
+        except (OSError, UnicodeDecodeError) as e:
             raise ShimError(f"Failed to fetch document '{doc_id}': {e!s}")
 
     def list_topics(self) -> list[str]:
@@ -111,8 +111,8 @@ Category: Regulatory""",
                     for line in f:
                         if line.startswith("Category:"):
                             topics.add(line.replace("Category:", "").strip())
-            except Exception:
-                continue
+            except (OSError, UnicodeDecodeError) as exc:
+                logger.debug("Skipping unreadable KB file %s: %s", name, exc)
         return list(topics)
 
     def get_tool_specs(self) -> list[tuple[str, Any, str]]:

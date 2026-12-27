@@ -8,7 +8,7 @@ from core.registry import get_framework_adapter
 def test_framework_adapters(framework_name, mock_llm, mock_config, shim_registry):
     try:
         framework_cls = get_framework_adapter(framework_name)
-    except Exception:
+    except (ImportError, KeyError, ValueError, RuntimeError):
         pytest.skip(f"Framework {framework_name} not available")
 
     framework = framework_cls(mock_llm, shim_registry.get_all_tools(), mock_config)

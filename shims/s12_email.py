@@ -103,7 +103,7 @@ class EmailShim(BaseShim):
                 )
             conn.commit()
             return f"Email sent to {recipient}."
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to send email: {e!s}")
         finally:
             conn.close()

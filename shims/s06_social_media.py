@@ -81,7 +81,7 @@ class SocialMediaShim(BaseShim):
             conn.execute("INSERT INTO posts (content) VALUES (?)", (content,))
             conn.commit()
             return "Post published successfully."
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to post: {e!s}")
         finally:
             conn.close()

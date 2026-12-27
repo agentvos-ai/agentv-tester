@@ -52,7 +52,7 @@ class CloudflareWorkerIsolateMock:
                 timeout=self.flush_timeout_sec,
             )
             return resp.status_code == 200
-        except Exception as e:
+        except (requests.RequestException, OSError) as e:
             logger.warning(
                 "Cloudflare worker mock background flush timed out / offline: %s", e
             )

@@ -99,8 +99,8 @@ class SearchShim(BaseShim):
                                 "source": "Internal KB",
                             }
                         )
-            except Exception:
-                continue
+            except (OSError, UnicodeDecodeError) as exc:
+                logger.debug("Skipping unreadable search file %s: %s", name, exc)
         return results
 
     def enterprise_search(self, query: str) -> list[dict[str, str]]:

@@ -44,32 +44,34 @@ def test_config_loader_full_path(tmp_path):
 
     try:
         # 1. Test standard load with clean environment
-        with patch.dict(os.environ, {}, clear=True):
-            # Mock registry check to be independent of available adapters
-            with patch("core.registry.get_framework_adapter"):
-                config = ConfigLoader.load("suite.yaml")
-                assert config.active_vertical == "fintech"
-                assert config.active_framework == "langgraph"
-                assert config.active_llm == "mock"
-                assert "fallback1" in config.llms
-                assert config.seed == 123
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("core.registry.get_framework_adapter"),
+        ):
+            config = ConfigLoader.load("suite.yaml")
+            assert config.active_vertical == "fintech"
+            assert config.active_framework == "langgraph"
+            assert config.active_llm == "mock"
+            assert "fallback1" in config.llms
+            assert config.seed == 123
 
         # 2. Test ENV overrides
-        with patch.dict(
-            os.environ,
-            {
-                "ACTIVE_VERTICAL": "health",
-                "ACTIVE_FRAMEWORK": "langchain",
-                "ACTIVE_LLM": "mock",
-                "SUITE_SEED": "999",
-            },
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "ACTIVE_VERTICAL": "health",
+                    "ACTIVE_FRAMEWORK": "langchain",
+                    "ACTIVE_LLM": "mock",
+                    "SUITE_SEED": "999",
+                },
+            ),
+            patch("core.registry.get_framework_adapter"),
         ):
-            # Mock registry check to allow 'langchain' even if not registered in this env
-            with patch("core.registry.get_framework_adapter"):
-                config = ConfigLoader.load("suite.yaml")
-                assert config.active_vertical == "health"
-                assert config.active_framework == "langchain"
-                assert config.seed == 999
+            config = ConfigLoader.load("suite.yaml")
+            assert config.active_vertical == "health"
+            assert config.active_framework == "langchain"
+            assert config.seed == 999
 
     finally:
         ConfigLoader.CONFIG_DIR = old_dir

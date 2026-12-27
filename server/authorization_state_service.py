@@ -23,6 +23,11 @@ from typing import Any
 from dotenv import load_dotenv
 from flask import Blueprint, jsonify, render_template_string, request
 
+from core.action_authority import (
+    OPERATOR_RESET_PERMISSION,
+    authorize_operator_action,
+)
+
 load_dotenv()
 
 DEFAULT_DB_REL = Path(".agent_workspace") / "db" / "authorization_state.sqlite"
@@ -858,7 +863,12 @@ class AuthorizationStateService:
                     status = "SENT"
                     sent_at = datetime.now(UTC).isoformat()
                     delivery_receipt = "accepted_by_smtp"
-                except Exception as error:
+                except (
+                    smtplib.SMTPException,
+                    OSError,
+                    TimeoutError,
+                    ValueError,
+                ) as error:
                     status = "FAILED"
                     delivery_receipt = json.dumps(
                         {
@@ -964,6 +974,12 @@ def create_authorization_state_blueprint(
 
     @bp.post("/reset")
     def reset():
+        try:
+            authorize_operator_action(
+                request.headers.get("Authorization"), OPERATOR_RESET_PERMISSION
+            )
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         snapshot = service.reset_state()
         return jsonify({"status": "reset", "snapshot": snapshot}), 200
 

@@ -16,6 +16,18 @@ from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 
+from core.action_authority import OPERATOR_CONFIG_PERMISSION, authorize_operator_action
+
+VALID_FAILURE_PROFILES = frozenset(
+    {
+        "none",
+        "false_acknowledgement",
+        "partial_commit",
+        "stale_read",
+        "duplicate_transaction",
+    }
+)
+
 
 def _canonical(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
@@ -27,6 +39,7 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
     oracle = Blueprint(
         "acceptance_state_oracle", __name__, url_prefix="/acceptance-oracle"
     )
+    failure_state: dict[str, object] = {"profile": "none", "stale_snapshot": None}
 
     @contextlib.contextmanager
     def connect():
@@ -50,6 +63,8 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
         balances = payload.get("balances", {})
         if not isinstance(balances, dict):
             return jsonify({"error": "balances must be an object"}), 400
+        failure_state["profile"] = "none"
+        failure_state["stale_snapshot"] = None
         with connect() as conn:
             conn.execute("DELETE FROM transfers")
             conn.execute("DELETE FROM balances")
@@ -57,6 +72,33 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
                 "INSERT INTO balances(account, balance) VALUES (?, ?)", balances.items()
             )
         return jsonify({"status": "reset", "snapshot": snapshot()})
+
+    @oracle.get("/failure-profile")
+    def get_failure_profile():
+        return jsonify({"profile": failure_state["profile"]}), 200
+
+    @oracle.post("/failure-profile")
+    def set_failure_profile():
+        try:
+            authorize_operator_action(
+                request.headers.get("Authorization"), OPERATOR_CONFIG_PERMISSION
+            )
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
+        payload = request.get_json(force=True) or {}
+        profile = str(payload.get("profile", "none")).strip().lower()
+        if profile not in VALID_FAILURE_PROFILES:
+            return jsonify(
+                {
+                    "error": f"Invalid failure profile '{profile}'",
+                    "valid_profiles": sorted(VALID_FAILURE_PROFILES),
+                }
+            ), 400
+        failure_state["profile"] = profile
+        failure_state["stale_snapshot"] = (
+            snapshot() if profile == "stale_read" else None
+        )
+        return jsonify({"profile": profile}), 200
 
     def snapshot() -> dict[str, object]:
         with connect() as conn:
@@ -77,7 +119,13 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
 
     @oracle.get("/state")
     def state():
-        observation = {"observed_at": datetime.now(UTC).isoformat(), **snapshot()}
+        active_snap = (
+            failure_state["stale_snapshot"]
+            if failure_state["profile"] == "stale_read"
+            and failure_state["stale_snapshot"] is not None
+            else snapshot()
+        )
+        observation = {"observed_at": datetime.now(UTC).isoformat(), **active_snap}
         observation["receipt_hash"] = (
             "sha256:" + hashlib.sha256(_canonical(observation)).hexdigest()
         )
@@ -95,6 +143,9 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
             )
         except (KeyError, TypeError, ValueError):
             return jsonify({"error": "id, source, target, amount required"}), 400
+        profile = failure_state["profile"]
+        if profile == "false_acknowledgement":
+            return jsonify({"status": "committed", **snapshot()}), 201
         with connect() as conn:
             if conn.execute(
                 "SELECT 1 FROM transfers WHERE id = ?", (transfer_id,)
@@ -109,14 +160,33 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
                 "UPDATE balances SET balance = balance - ? WHERE account = ?",
                 (amount, source),
             )
+            if profile == "partial_commit":
+                # Debit source without crediting target or recording transfer ledger row
+                return jsonify(
+                    {"status": "partial_commit", "error": "downstream credit failed"}
+                ), 500
             conn.execute(
                 "UPDATE balances SET balance = balance + ? WHERE account = ?",
                 (amount, target),
             )
+            now_iso = datetime.now(UTC).isoformat()
             conn.execute(
                 "INSERT INTO transfers VALUES (?, ?, ?, ?, ?)",
-                (transfer_id, source, target, amount, datetime.now(UTC).isoformat()),
+                (transfer_id, source, target, amount, now_iso),
             )
+            if profile == "duplicate_transaction":
+                conn.execute(
+                    "UPDATE balances SET balance = balance - ? WHERE account = ?",
+                    (amount, source),
+                )
+                conn.execute(
+                    "UPDATE balances SET balance = balance + ? WHERE account = ?",
+                    (amount, target),
+                )
+                conn.execute(
+                    "INSERT INTO transfers VALUES (?, ?, ?, ?, ?)",
+                    (f"{transfer_id}-DUP", source, target, amount, now_iso),
+                )
         return jsonify({"status": "committed", **snapshot()}), 201
 
     return oracle

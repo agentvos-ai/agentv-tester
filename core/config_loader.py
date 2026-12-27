@@ -71,7 +71,7 @@ class ConfigLoader:
         try:
             ensure_framework(framework)
             get_framework_adapter(framework)
-        except Exception as e:
+        except (ImportError, KeyError, ValueError, RuntimeError) as e:
             raise ConfigError(f"Invalid framework configuration: {e!s}")
 
         vertical_cfg = loader._read(f"verticals/{vertical}.yaml")

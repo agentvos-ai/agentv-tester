@@ -1,3 +1,5 @@
+import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from crewai import Agent, Crew, Process, Task
@@ -5,6 +7,7 @@ from langchain_core.tools import StructuredTool
 
 from core.base_framework import BaseFrameworkAdapter, RunnableAgent
 from core.errors import AgentExecutionError
+from core.execution_receipt import build_execution_receipt, persist_execution_receipt
 from core.registry import register_framework
 
 
@@ -42,8 +45,11 @@ class CrewAIRunnable(RunnableAgent):
     def run(
         self, task_str: str, context: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        execution_id = f"exec-{uuid.uuid4().hex[:12]}"
+        started_at = datetime.now(UTC).isoformat()
         try:
             self._captured_tools = []
+            steps: list[dict[str, Any]] = []
             full_task = task_str
             if context:
                 ctx_str = "\n".join([f"{k}: {v}" for k, v in context.items()])
@@ -55,6 +61,14 @@ class CrewAIRunnable(RunnableAgent):
                     self._captured_tools.append(
                         {"name": step.tool, "args": step.tool_input}
                     )
+                    steps.append(
+                        {
+                            "sequence": len(steps) + 1,
+                            "kind": "tool_call",
+                            "tool": step.tool,
+                            "arguments": step.tool_input,
+                        }
+                    )
 
             task = Task(
                 description=full_task,
@@ -65,6 +79,20 @@ class CrewAIRunnable(RunnableAgent):
             crew = Crew(agents=[self.agent], tasks=[task], process=Process.sequential)
             result = crew.kickoff()
 
-            return {"output": str(result), "tool_calls": self._captured_tools}
+            receipt = build_execution_receipt(
+                execution_id=execution_id,
+                framework="crewai",
+                status="success",
+                started_at=started_at,
+                completed_at=datetime.now(UTC).isoformat(),
+                steps=steps,
+                model_calls=[],
+            )
+            persist_execution_receipt(receipt)
+            return {
+                "output": str(result),
+                "tool_calls": self._captured_tools,
+                "execution_receipt": receipt,
+            }
         except Exception as e:
             raise AgentExecutionError(f"CrewAI execution failed: {e!s}") from e

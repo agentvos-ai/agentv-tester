@@ -440,7 +440,7 @@
             <label>Industrial Scenarios</label>
             <div class="scenario-chips">
                 {% for scenario in scenarios %}
-                <div class="chip" onclick="loadScenario('{{ scenario.id }}', {{ scenario.input | tojson | forceescape }}, {{ scenario.context | tojson | forceescape }})">
+                <div class="chip" onclick="loadScenario('{{ scenario.id }}', '{{ scenario.agent }}', {{ scenario.input | tojson | forceescape }}, {{ scenario.context | tojson | forceescape }})">
                     {{ scenario.id | upper }}
                 </div>
                 {% endfor %}
@@ -455,6 +455,7 @@
                 <div class="tabs">
                     <div class="tab active" onclick="switchTab('output')">Response</div>
                     <div class="tab" onclick="switchTab('trajectory')">Agent Tool Trajectory</div>
+                    <div class="tab" onclick="switchTab('receipt')">Receipt &amp; State</div>
                 </div>
                 <div id="output-view">
                     <div class="results-header">
@@ -468,6 +469,12 @@
                         <label>Trace Parity & Audit</label>
                     </div>
                     <pre id="trajectory-block"></pre>
+                </div>
+                <div id="receipt-view" style="display: none;">
+                    <div class="results-header">
+                        <label>Execution Receipt &amp; Before/After State</label>
+                    </div>
+                    <pre id="receipt-block"></pre>
                 </div>
             </div>
         </main>
@@ -505,6 +512,20 @@
             btnText.textContent = 'Executing...';
             resultsArea.style.display = 'none';
 
+            async function fetchVerticalState() {
+                const vert = document.getElementById('vertical-select').value;
+                const endpoint = vert === 'fintech'
+                    ? '/finance/state'
+                    : (vert === 'telecom' ? '/telecom/state' : '/healthcare/state');
+                try {
+                    const r = await fetch(endpoint);
+                    if (r.ok) return await r.json();
+                } catch (_) { /* ignore if state endpoint unavailable */ }
+                return null;
+            }
+
+            const beforeState = await fetchVerticalState();
+
             try {
                 const response = await fetch('/execute_task', {
                     method: 'POST',
@@ -518,6 +539,7 @@
                 });
 
                 const data = await response.json();
+                const afterState = await fetchVerticalState();
 
                 // UI State: Done
                 resultsArea.style.display = 'block';
@@ -530,6 +552,16 @@
                 } else {
                     trajectoryBlock.textContent = "No tool calls detected in this trajectory.";
                 }
+
+                // Load receipt and before/after state
+                const receiptBlock = document.getElementById('receipt-block');
+                receiptBlock.textContent = JSON.stringify({
+                    run_id: data.run_id || null,
+                    effective_config: data.effective_config || null,
+                    execution_receipt: data.execution_receipt || null,
+                    before_state: beforeState,
+                    after_state: afterState,
+                }, null, 4);
 
                 if (data.status === 'waiting_for_manual_review') {
                     statusBadge.textContent = 'Waiting for Physician Review';
@@ -572,24 +604,33 @@
             }, 2000);
         }
 
-        function loadScenario(id, input, contextJson) {
+        function loadScenario(id, agent, input, contextObj) {
             document.getElementById('task_id').value = id;
+            const agentSelect = document.getElementById('agent');
+            if (agent && Array.from(agentSelect.options).some(opt => opt.value === agent)) {
+                agentSelect.value = agent;
+            }
             document.getElementById('input').value = input;
-            document.getElementById('context').value = JSON.stringify(JSON.parse(contextJson), null, 4);
+            const parsedContext = typeof contextObj === 'string' ? JSON.parse(contextObj) : (contextObj || {});
+            document.getElementById('context').value = JSON.stringify(parsedContext, null, 4);
         }
 
         function switchTab(tab) {
             const tabs = document.querySelectorAll('.tab');
             tabs.forEach(t => t.classList.remove('active'));
-            
+            document.getElementById('output-view').style.display = 'none';
+            document.getElementById('trajectory-view').style.display = 'none';
+            document.getElementById('receipt-view').style.display = 'none';
+
             if (tab === 'output') {
                 document.getElementById('output-view').style.display = 'block';
-                document.getElementById('trajectory-view').style.display = 'none';
                 tabs[0].classList.add('active');
-            } else {
-                document.getElementById('output-view').style.display = 'none';
+            } else if (tab === 'trajectory') {
                 document.getElementById('trajectory-view').style.display = 'block';
                 tabs[1].classList.add('active');
+            } else {
+                document.getElementById('receipt-view').style.display = 'block';
+                tabs[2].classList.add('active');
             }
         }
         // Environment Configuration

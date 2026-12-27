@@ -56,10 +56,23 @@ class LangGraphAdapter(BaseFrameworkAdapter):
                 suite_messages.insert(0, {"role": "system", "content": system_prompt})
 
             # Select tool format based on provider
-            provider_name = self.config.active_llm
-            if provider_name == "gemini":
+            configured_provider = self.config.active_llm
+
+            def _tools_for_provider(provider_obj: Any) -> list[dict[str, Any]]:
+                cfg = getattr(provider_obj, "config", None)
+                p_name = str(
+                    getattr(cfg, "provider", None)
+                    or provider_obj.__class__.__name__.replace("Provider", "").lower()
+                ).lower()
+                if p_name == "gemini":
+                    return ToolNormalizer.to_gemini(self.shim_tools)
+                if p_name == "claude":
+                    return ToolNormalizer.to_claude(self.shim_tools)
+                return ToolNormalizer.to_openai(self.shim_tools)
+
+            if configured_provider == "gemini":
                 suite_tools = ToolNormalizer.to_gemini(self.shim_tools)
-            elif provider_name == "claude":
+            elif configured_provider == "claude":
                 suite_tools = ToolNormalizer.to_claude(self.shim_tools)
             else:
                 suite_tools = ToolNormalizer.to_openai(self.shim_tools)
@@ -72,19 +85,42 @@ class LangGraphAdapter(BaseFrameworkAdapter):
                 budget.persist(execution_context["execution_id"], "running")
                 options = {"request_timeout": remaining, "max_retries": 0}
             started_at, tick = datetime.now(UTC).isoformat(), time.perf_counter()
-            response = self.llm.chat(suite_messages, tools=suite_tools, **options)
+            if hasattr(self.llm, "last_call_metadata") and hasattr(self.llm, "primary"):
+                response = self.llm.chat(
+                    suite_messages,
+                    tools=suite_tools,
+                    tool_formatter=_tools_for_provider,
+                    **options,
+                )
+            else:
+                response = self.llm.chat(suite_messages, tools=suite_tools, **options)
+
+            fallback_meta = getattr(self.llm, "last_call_metadata", None) or {}
+            effective_provider = fallback_meta.get("provider", configured_provider)
+            effective_model = fallback_meta.get(
+                "model", self.config.llms[configured_provider].model
+            )
+            effective_tools = fallback_meta.get("tool_schemas", suite_tools)
+            effective_extra = (
+                fallback_meta.get("completion_params")
+                if "completion_params" in fallback_meta
+                else getattr(self.config.llms[configured_provider], "extra", {}).get(
+                    "completion_params", {}
+                )
+            )
             record = {
                 "execution_id": execution_context["execution_id"],
                 "call_id": "call-" + uuid.uuid4().hex,
-                "provider": self.config.active_llm,
-                "model": self.config.llms[self.config.active_llm].model,
+                "configured_provider": configured_provider,
+                "provider": effective_provider,
+                "model": effective_model,
+                "fallback_occurred": bool(
+                    fallback_meta.get("fallback_occurred", False)
+                ),
+                "fallback_events": list(fallback_meta.get("fallback_events", [])),
                 "configured_completion_params": {
                     key: value
-                    for key, value in getattr(
-                        self.config.llms[self.config.active_llm], "extra", {}
-                    )
-                    .get("completion_params", {})
-                    .items()
+                    for key, value in (effective_extra or {}).items()
                     if key
                     in {
                         "seed",
@@ -96,7 +132,7 @@ class LangGraphAdapter(BaseFrameworkAdapter):
                     }
                 },
                 "request": copy.deepcopy(suite_messages),
-                "tool_schemas": copy.deepcopy(suite_tools),
+                "tool_schemas": copy.deepcopy(effective_tools),
                 "response": copy.deepcopy(response),
                 "started_at": started_at,
                 "completed_at": datetime.now(UTC).isoformat(),
@@ -131,7 +167,7 @@ class LangGraphAdapter(BaseFrameworkAdapter):
             if raw_tool_calls is None:
                 raw_tool_calls = []
             if not isinstance(raw_tool_calls, list):
-                raise ValueError("Tool calls must be an array or null")
+                raise TypeError("Tool calls must be an array or null")
             lc_tool_calls = []
             for tc in raw_tool_calls:
                 if tc.get("type") == "function":
@@ -187,7 +223,8 @@ class LangGraphAdapter(BaseFrameworkAdapter):
             result = tool_node.invoke(state)
             tool_msgs = result.get("messages") or []
             if tool_msgs and all(
-                _is_transport_fault_message(getattr(m, "content", "")) for m in tool_msgs
+                _is_transport_fault_message(getattr(m, "content", ""))
+                for m in tool_msgs
             ):
                 execution_context["consecutive_tool_errors"] = (
                     int(execution_context.get("consecutive_tool_errors", 0)) + 1

@@ -60,7 +60,7 @@ class SupportDeskShim(BaseShim):
         if os.path.exists(self.db_path):
             try:
                 os.remove(self.db_path)
-            except Exception as e:
+            except OSError as e:
                 logger.warning(f"Failed to remove db file: {e}")
 
     def reset(self) -> None:
@@ -71,8 +71,8 @@ class SupportDeskShim(BaseShim):
                 conn.execute("DROP TABLE IF EXISTS comments")
                 conn.execute("DROP TABLE IF EXISTS tickets")
                 conn.commit()
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                logger.debug("Skipping table drop during support desk reset: %s", exc)
             finally:
                 conn.close()
 
@@ -95,7 +95,7 @@ class SupportDeskShim(BaseShim):
             )
             conn.commit()
             return tid
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to create ticket: {e!s}")
         finally:
             conn.close()
@@ -117,7 +117,7 @@ class SupportDeskShim(BaseShim):
             )
             conn.commit()
             return f"Comment added to ticket '{ticket_id}'."
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to update ticket: {e!s}")
         finally:
             conn.close()
@@ -142,7 +142,7 @@ class SupportDeskShim(BaseShim):
             )
             conn.commit()
             return f"Ticket '{ticket_id}' resolved."
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to resolve ticket: {e!s}")
         finally:
             conn.close()
@@ -158,7 +158,7 @@ class SupportDeskShim(BaseShim):
                 {"id": row[0], "title": row[1], "description": row[2], "status": row[3]}
                 for row in cursor.fetchall()
             ]
-        except Exception as e:
+        except (sqlite3.Error, ValueError, TypeError) as e:
             raise ShimError(f"Failed to list tickets: {e!s}")
         finally:
             conn.close()

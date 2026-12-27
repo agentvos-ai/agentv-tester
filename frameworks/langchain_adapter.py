@@ -1,3 +1,4 @@
+import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -8,6 +9,7 @@ from langchain_core.tools import StructuredTool
 
 from core.base_framework import BaseFrameworkAdapter, RunnableAgent
 from core.errors import AgentExecutionError
+from core.execution_receipt import build_execution_receipt, persist_execution_receipt
 from core.registry import register_framework
 from core.tool_utils import ToolNormalizer
 
@@ -37,15 +39,15 @@ class LangChainAdapter(BaseFrameworkAdapter):
         )
 
         # 3. Use our LLM as a LangChain-compatible model
-        # For simplicity, we'll implement a minimal wrapper
-        lc_llm = self._get_lc_llm()
+        model_calls: list[dict[str, Any]] = []
+        lc_llm = self._get_lc_llm(model_calls)
 
         agent = create_structured_chat_agent(lc_llm, tools, prompt)
         executor = AgentExecutor(
             agent=agent, tools=tools, verbose=True, return_intermediate_steps=True
         )
 
-        return LangChainRunnable(executor)
+        return LangChainRunnable(executor, model_calls=model_calls)
 
     def _get_lc_tools(self) -> list[StructuredTool]:
         lc_tools = []
@@ -63,7 +65,7 @@ class LangChainAdapter(BaseFrameworkAdapter):
                 )
         return lc_tools
 
-    def _get_lc_llm(self):
+    def _get_lc_llm(self, model_calls: list[dict[str, Any]] | None = None):
         from langchain_core.language_models.chat_models import BaseChatModel
         from langchain_core.messages import (
             AIMessage,
@@ -74,6 +76,7 @@ class LangChainAdapter(BaseFrameworkAdapter):
         from langchain_core.outputs import ChatGeneration, ChatResult
 
         adapter_self = self
+        calls_log = model_calls if model_calls is not None else []
 
         class SuiteChatModel(BaseChatModel):
             def _generate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -105,7 +108,36 @@ class LangChainAdapter(BaseFrameworkAdapter):
                 else:
                     suite_tools = ToolNormalizer.to_openai(adapter_self.shim_tools)
 
+                call_started = datetime.now(UTC).isoformat()
+                tick = time.perf_counter()
                 resp = adapter_self.llm.chat(suite_msgs, tools=suite_tools)
+                fallback_meta = (
+                    getattr(adapter_self.llm, "last_call_metadata", None) or {}
+                )
+                configured_cfg = (
+                    adapter_self.config.llms.get(provider_name)
+                    if isinstance(getattr(adapter_self.config, "llms", None), dict)
+                    else None
+                )
+                calls_log.append(
+                    {
+                        "call_id": f"call-{uuid.uuid4().hex[:12]}",
+                        "configured_provider": provider_name,
+                        "provider": fallback_meta.get("provider", provider_name),
+                        "model": fallback_meta.get(
+                            "model", getattr(configured_cfg, "model", "unknown")
+                        ),
+                        "fallback_occurred": bool(
+                            fallback_meta.get("fallback_occurred", False)
+                        ),
+                        "fallback_events": list(
+                            fallback_meta.get("fallback_events", [])
+                        ),
+                        "started_at": call_started,
+                        "completed_at": datetime.now(UTC).isoformat(),
+                        "duration_seconds": time.perf_counter() - tick,
+                    }
+                )
                 msg = resp["choices"][0]["message"]
 
                 # Convert suite tool_calls back to LangChain format
@@ -130,10 +162,17 @@ class LangChainAdapter(BaseFrameworkAdapter):
 
 
 class LangChainRunnable(RunnableAgent):
-    def __init__(self, executor: AgentExecutor):
+    def __init__(
+        self,
+        executor: AgentExecutor,
+        model_calls: list[dict[str, Any]] | None = None,
+    ):
         self.executor = executor
+        self.model_calls = model_calls if model_calls is not None else []
 
     def run(self, task: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.model_calls.clear()
+        execution_id = f"exec-{uuid.uuid4().hex[:12]}"
         started_at = datetime.now(UTC).isoformat()
         try:
             full_task = task
@@ -171,13 +210,16 @@ class LangChainRunnable(RunnableAgent):
                     seq += 1
 
             completed_at = datetime.now(UTC).isoformat()
-            execution_receipt = {
-                "execution_id": f"exec-{uuid.uuid4().hex[:12]}",
-                "steps": steps,
-                "started_at": started_at,
-                "completed_at": completed_at,
-                "status": "success",
-            }
+            execution_receipt = build_execution_receipt(
+                execution_id=execution_id,
+                framework="langchain",
+                status="success",
+                started_at=started_at,
+                completed_at=completed_at,
+                steps=steps,
+                model_calls=self.model_calls,
+            )
+            persist_execution_receipt(execution_receipt)
 
             return {
                 "output": result["output"],

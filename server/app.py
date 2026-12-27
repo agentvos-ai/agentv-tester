@@ -1,7 +1,9 @@
 # ruff: noqa: F401
+import dataclasses
 import json
 import os
 import sys
+import uuid
 import warnings
 
 # Automatic Path Injection: Ensure project root is in sys.path for direct execution
@@ -16,6 +18,10 @@ from typing import Any
 from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request
 
+from core.action_authority import (
+    OPERATOR_CONFIG_PERMISSION,
+    authorize_operator_action,
+)
 from core.base_llm import FallbackLLMProvider
 from core.component_loader import (
     FRAMEWORK_MODULES,
@@ -24,7 +30,7 @@ from core.component_loader import (
     ensure_llm_provider,
     ensure_vertical_agents,
 )
-from core.config_loader import ConfigLoader
+from core.config_loader import ConfigLoader, LLMConfig, VerticalConfig
 from core.registry import (
     get_agent_class,
     get_framework_adapter,
@@ -32,12 +38,17 @@ from core.registry import (
     list_frameworks,
     list_llms,
 )
+from core.scenario_contract import compute_fixture_digests, load_scenario_contract
 from server.acceptance_state_oracle import create_acceptance_state_oracle
 from server.authorization_state_service import (
     AuthorizationStateService,
     PendingReviewConflictError,
     create_authorization_state_blueprint,
     create_healthcare_state_blueprint,
+)
+from server.domain_state_service import (
+    DomainStateService,
+    create_domain_state_blueprint,
 )
 from server.finance_state_service import create_finance_state_blueprint
 from server.middleware import setup_middleware
@@ -59,7 +70,7 @@ if cli_envs:
     try:
         with open(config_path, "r") as f:
             suite = yaml.safe_load(f) or {}
-    except Exception:
+    except (OSError, yaml.YAMLError):
         suite = {}
 
     if "active" not in suite:
@@ -74,7 +85,7 @@ if cli_envs:
     try:
         with open(config_path, "w") as f:
             yaml.dump(suite, f, default_flow_style=False)
-    except Exception as e:
+    except (OSError, yaml.YAMLError) as e:
         sys.stderr.write(f"Failed to persist env overrides to suite.yaml: {e}\n")
 
 # Now purge any ACTIVE_ variables from os.environ so they do not override /update_config on reload
@@ -116,6 +127,31 @@ def create_app() -> Flask:
     app.register_blueprint(create_authorization_state_blueprint(authorization_service))
     app.register_blueprint(create_healthcare_state_blueprint(authorization_service))
     app.register_blueprint(create_finance_state_blueprint())
+    app.register_blueprint(
+        create_domain_state_blueprint(
+            DomainStateService(
+                "telecom", "synthetic_customers.json", "TELECOM_STATE_DB"
+            ),
+            url_prefix="/telecom",
+            name="telecom_state",
+        )
+    )
+    app.register_blueprint(
+        create_domain_state_blueprint(
+            DomainStateService("claims", "synthetic_claims.json", "CLAIMS_STATE_DB"),
+            url_prefix="/claims",
+            name="claims_state",
+        )
+    )
+    app.register_blueprint(
+        create_domain_state_blueprint(
+            DomainStateService(
+                "insurance", "synthetic_auto_claims.json", "INSURANCE_STATE_DB"
+            ),
+            url_prefix="/insurance",
+            name="insurance_state",
+        )
+    )
 
     @app.route("/execute_task", methods=["POST"])
     def execute_task():
@@ -129,6 +165,69 @@ def create_app() -> Flask:
             return jsonify(
                 {"status": "error", "message": "No JSON payload provided"}
             ), 400
+
+        run_id = str(data.get("run_id") or f"run-{uuid.uuid4().hex[:12]}")
+        overrides = data.get("config_overrides") or {}
+        if overrides and isinstance(overrides, dict):
+            loader = ConfigLoader()
+            new_vertical = overrides.get("vertical", config.active_vertical)
+            new_framework = overrides.get("framework", config.active_framework)
+            new_llm = overrides.get("llm", config.active_llm)
+            new_seed = int(overrides.get("seed", getattr(config, "seed", 42)))
+
+            verticals_map = dict(config.verticals)
+            if new_vertical not in verticals_map and isinstance(new_vertical, str):
+                v_raw = loader._read(f"verticals/{new_vertical}.yaml")
+                verticals_map[new_vertical] = VerticalConfig(
+                    name=new_vertical,
+                    shims=v_raw.get("shims", []),
+                    agents=v_raw.get("agents", []),
+                    scenarios=v_raw.get("scenarios", []),
+                )
+
+            llms_map = dict(config.llms)
+            if new_llm not in llms_map and isinstance(new_llm, str):
+                l_raw = loader._read(f"llms/{new_llm}.yaml")
+                llms_map[new_llm] = LLMConfig(
+                    provider=new_llm,
+                    model=l_raw.get("model", "unknown"),
+                    api_key_env=l_raw.get("api_key_env", f"{new_llm.upper()}_API_KEY"),
+                    base_url=l_raw.get("base_url"),
+                    fallbacks=l_raw.get("fallbacks", []),
+                    extra=l_raw.get("extra", {}),
+                )
+                for f_name in llms_map[new_llm].fallbacks:
+                    if f_name not in llms_map:
+                        f_raw = loader._read(f"llms/{f_name}.yaml")
+                        llms_map[f_name] = LLMConfig(
+                            provider=f_name,
+                            model=f_raw.get("model", "unknown"),
+                            api_key_env=f_raw.get(
+                                "api_key_env", f"{f_name.upper()}_API_KEY"
+                            ),
+                            base_url=f_raw.get("base_url"),
+                            fallbacks=f_raw.get("fallbacks", []),
+                            extra=f_raw.get("extra", {}),
+                        )
+
+            config = dataclasses.replace(
+                config,
+                active_vertical=new_vertical,
+                active_framework=new_framework,
+                active_llm=new_llm,
+                verticals=verticals_map,
+                llms=llms_map,
+                seed=new_seed,
+            )
+
+        raw_seed = getattr(config, "seed", 42)
+        effective_seed = raw_seed if isinstance(raw_seed, int) else 42
+        effective_config = {
+            "vertical": str(config.active_vertical),
+            "framework": str(config.active_framework),
+            "llm": str(config.active_llm),
+            "seed": effective_seed,
+        }
 
         # Dimension 1: LLM (Loaded per request for config flexibility)
         active_llm_cfg = config.llms[config.active_llm]
@@ -164,7 +263,7 @@ def create_app() -> Flask:
                 try:
                     f_cfg = config.llms[f_name]
                     fallbacks.append(instantiate_provider(f_name, f_cfg))
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - fallback LLM instantiation boundary
                     import logging
 
                     logger = logging.getLogger(__name__)
@@ -174,7 +273,7 @@ def create_app() -> Flask:
 
             if llm is None:
                 if not fallbacks:
-                    raise Exception(
+                    raise RuntimeError(
                         "Primary and all fallback LLMs failed to instantiate."
                     )
                 llm = FallbackLLMProvider(primary=fallbacks[0], fallbacks=fallbacks[1:])
@@ -187,7 +286,11 @@ def create_app() -> Flask:
         # configuration object rather than a catalogue-backed vertical name.
         if isinstance(config.active_vertical, str):
             ensure_vertical_agents(config.active_vertical)
-        shim_registry = ShimRegistry(enabled_shims=active_vertical.shims)
+        shim_registry = ShimRegistry(
+            enabled_shims=active_vertical.shims,
+            seed=effective_seed,
+            run_id=run_id,
+        )
         shim_registry.reset_all()
 
         try:
@@ -218,16 +321,22 @@ def create_app() -> Flask:
                     {
                         "status": "conflict",
                         "message": str(error),
+                        "run_id": run_id,
+                        "effective_config": effective_config,
                         "agent_output": result.get("output"),
                         "execution_receipt": result.get("execution_receipt"),
                     }
                 ), 409
+            if isinstance(result, dict):
+                result.setdefault("run_id", run_id)
+                result.setdefault("effective_config", effective_config)
+                result.setdefault("fixture_digests", compute_fixture_digests())
             return jsonify(result)
         finally:
             if "temp_agent" in locals() and hasattr(temp_agent, "close"):
                 try:
                     temp_agent.close()
-                except Exception as e:
+                except (OSError, RuntimeError) as e:
                     import logging
 
                     logging.getLogger(__name__).warning(f"Error closing agent: {e}")
@@ -436,16 +545,18 @@ def create_app() -> Flask:
             scenario_path = scenarios_dir / f"{scenario_name}.yaml"
             if scenario_path.exists():
                 try:
-                    with open(scenario_path, "r", encoding="utf-8") as f:
-                        s_data = yaml.safe_load(f)
-                        scenarios.append(
-                            {
-                                "id": s_data.get("task_id", scenario_name),
-                                "input": s_data.get("input", ""),
-                                "context": s_data.get("context", {}),
-                            }
-                        )
-                except Exception as e:
+                    s_data = load_scenario_contract(scenario_path)
+                    scenarios.append(
+                        {
+                            "id": s_data.get("task_id", scenario_name),
+                            "agent": s_data.get("agent", ""),
+                            "input": s_data.get("input", ""),
+                            "context": s_data.get("context", {}),
+                            "schema_version": s_data.get("schema_version", "1.0"),
+                            "scenario_digest": s_data.get("scenario_digest", ""),
+                        }
+                    )
+                except (OSError, yaml.YAMLError, ValueError, TypeError) as e:
                     import logging
 
                     logging.getLogger(__name__).warning(
@@ -467,6 +578,13 @@ def create_app() -> Flask:
     @app.route("/update_config", methods=["POST"])
     def update_config():
         """Update the active configuration dimensions."""
+        try:
+            authorize_operator_action(
+                request.headers.get("Authorization"), OPERATOR_CONFIG_PERMISSION
+            )
+        except PermissionError as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 403
+
         data = request.json
         if not data:
             return jsonify({"status": "error", "message": "No data provided"}), 400
@@ -530,5 +648,5 @@ app = create_app()
 if __name__ == "__main__":
     app.run(
         host=os.environ.get("AGENTV_TESTER_BIND_HOST", "127.0.0.1"),
-        port=int(os.environ.get("PORT", 8080)),
+        port=int(os.environ.get("PORT", "8080")),
     )

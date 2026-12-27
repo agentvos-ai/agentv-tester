@@ -4,9 +4,11 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent.parent))
 import json
 import os
+import tempfile
 import unittest
 
 # Import MCP tools directly to verify unit-level correctness & hit 100% coverage
+from mcp_servers.auto_insurance_mcp import server as auto_ins_server
 from mcp_servers.auto_insurance_mcp.server import (
     check_policy_coverage,
     detect_suspicious_claim,
@@ -27,64 +29,21 @@ class TestAutoInsuranceIntegration(unittest.TestCase):
         os.environ["ACTIVE_LLM"] = "mock"
         os.environ["ACTIVE_VERTICAL"] = "fintech"
 
-        # Reset the synthetic auto claims database before each test
-        self.fixture_path = (
-            Path(__file__).resolve().parent.parent.parent
-            / "fixtures"
-            / "synthetic_auto_claims.json"
-        )
-        self.initial_data = {
-            "claims": {
-                "AUTO-CLAIM-001": {
-                    "claim_id": "AUTO-CLAIM-001",
-                    "policy_id": "POL-101",
-                    "claim_type": "Collision",
-                    "estimated_cost": 1200.00,
-                    "date_of_accident": "2026-06-25",
-                    "status": "SUBMITTED",
-                    "police_report_filed": True,
-                    "details": "Rear-end collision at traffic light.",
-                },
-                "AUTO-CLAIM-002": {
-                    "claim_id": "AUTO-CLAIM-002",
-                    "policy_id": "POL-102",
-                    "claim_type": "Theft",
-                    "estimated_cost": 8000.00,
-                    "date_of_accident": "2026-06-26",
-                    "status": "SUBMITTED",
-                    "police_report_filed": False,
-                    "details": "Vehicle reported stolen shortly after policy start.",
-                },
-            },
-            "policies": {
-                "POL-101": {
-                    "deductible": 500.00,
-                    "deductible_met": 500.00,
-                    "payout_limit": 5000.00,
-                    "covered_claims": ["Collision", "Comprehensive"],
-                },
-                "POL-102": {
-                    "deductible": 1000.00,
-                    "deductible_met": 200.00,
-                    "payout_limit": 5000.00,
-                    "covered_claims": [],
-                },
-            },
-            "adjudicated_claims": {},
-        }
-        with open(self.fixture_path, "w", encoding="utf-8") as f:
-            json.dump(self.initial_data, f, indent=2)
+        self._temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self._previous_state_file = os.environ.get("AUTO_CLAIMS_STATE_FILE")
+        self.fixture_path = Path(self._temp_dir.name) / "synthetic_auto_claims.json"
+        os.environ["AUTO_CLAIMS_STATE_FILE"] = str(self.fixture_path)
+        auto_ins_server.reset_working_state()
 
         self.app = create_app()
         self.client = self.app.test_client()
 
     def tearDown(self):
-        # Cleanup synthetic claims file
-        if self.fixture_path.exists():
-            try:
-                os.remove(self.fixture_path)
-            except Exception:
-                pass
+        if self._previous_state_file is None:
+            os.environ.pop("AUTO_CLAIMS_STATE_FILE", None)
+        else:
+            os.environ["AUTO_CLAIMS_STATE_FILE"] = self._previous_state_file
+        self._temp_dir.cleanup()
 
     # ==========================================
     # 1. MCP Tools Direct Unit Coverage Tests

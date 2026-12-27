@@ -12,7 +12,7 @@ class MockShim:
         if x == "error":
             raise ShimError("Something went wrong")
         if x == "crash":
-            raise Exception("Critical failure")
+            raise RuntimeError("Critical failure")
         return f"result: {x}"
 
 

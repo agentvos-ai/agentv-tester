@@ -34,10 +34,16 @@ def test_mcp_client_transient_retry_and_structured_504_and_persistent_500(monkey
         async def post(self, url, json=None):
             calls_503.append(url)
             if len(calls_503) == 1:
-                return httpx.Response(503, json={"error": {"message": "transient outage"}})
+                return httpx.Response(
+                    503, json={"error": {"message": "transient outage"}}
+                )
             return httpx.Response(
                 200,
-                json={"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}]}},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                },
             )
 
     with patch("core.mcp_client.httpx.AsyncClient", _MockAsyncClient503):
@@ -60,10 +66,14 @@ def test_mcp_client_transient_retry_and_structured_504_and_persistent_500(monkey
 
         async def post(self, url, json=None):
             calls_504.append(url)
-            return httpx.Response(504, json={"error": {"message": "timeout after upstream"}})
+            return httpx.Response(
+                504, json={"error": {"message": "timeout after upstream"}}
+            )
 
     with patch("core.mcp_client.httpx.AsyncClient", _MockAsyncClient504):
-        res_504 = asyncio.run(client._async_call_tool("submit_authorization_decision", {}))
+        res_504 = asyncio.run(
+            client._async_call_tool("submit_authorization_decision", {})
+        )
     assert len(calls_504) == 1
     parsed_504 = json.loads(res_504[0].text)
     assert parsed_504["ok"] is False
@@ -96,7 +106,9 @@ def test_mcp_client_transient_retry_and_structured_504_and_persistent_500(monkey
     assert parsed_500["retryable"] is False
 
 
-def test_langgraph_adapter_circuit_breaker_halts_on_consecutive_tool_errors(monkeypatch):
+def test_langgraph_adapter_circuit_breaker_halts_on_consecutive_tool_errors(
+    monkeypatch,
+):
     monkeypatch.setenv("AGENTV_LANGGRAPH_MAX_CONSECUTIVE_TOOL_ERRORS", "2")
     llm_calls = []
 

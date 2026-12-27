@@ -15,6 +15,10 @@ PRIVATE_AUTHORITY_ENV = frozenset(
     }
 )
 
+OPERATOR_RESET_PERMISSION = "operator.state.reset"
+OPERATOR_CONFIG_PERMISSION = "operator.config.update"
+VERIFIER_READ_PERMISSION = "verifier.state.read"
+
 
 @dataclass(frozen=True)
 class ActionPrincipal:
@@ -71,3 +75,18 @@ def require_principal(principal, permission):
     ):
         raise PermissionError("A server-authenticated action principal is required")
     return principal
+
+
+def authorize_operator_action(authorization, permission):
+    """Enforce operator authentication when principals or strict operator auth are configured."""
+    principals_file = os.environ.get("AGENTV_TESTER_ACTION_PRINCIPALS_FILE")
+    require_auth = os.environ.get(
+        "AGENTV_TESTER_REQUIRE_OPERATOR_AUTH", ""
+    ).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if principals_file or require_auth:
+        return authenticate_action(authorization, permission)
+    return None
