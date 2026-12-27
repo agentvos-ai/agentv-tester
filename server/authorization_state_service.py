@@ -15,6 +15,7 @@ import secrets
 import smtplib
 import sqlite3
 import uuid
+from copy import deepcopy
 from datetime import UTC, datetime
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -76,38 +77,36 @@ class AuthorizationStateService:
     """Durable state authority for authorizations, human reviews, and notification outbox."""
 
     def __init__(self, db_path: str | Path | None = None, namespace: str | None = None):
+        repo_root = Path(__file__).resolve().parent.parent
         ns = (
             namespace
             or os.environ.get("STATE_NAMESPACE")
             or os.environ.get("AGENTV_TESTER_STATE_NAMESPACE")
-        )
-        self.namespace = (ns or "default").strip() or "default"
-        if db_path is None:
+            or ""
+        ).strip()
+        self.namespace = ns or "default"
+        if db_path is not None:
+            base_path = Path(db_path)
+        else:
             env_path = os.environ.get("AUTHORIZATION_STATE_DB") or os.environ.get(
                 "HEALTHCARE_STATE_DB"
             )
-            if env_path:
-                self.db_path = Path(env_path).resolve()
-            elif ns:
-                safe_ns = "".join(
-                    c if c.isalnum() or c in {"-", "_"} else "_" for c in ns
-                )
-                repo_root = Path(__file__).resolve().parent.parent
-                self.db_path = (
-                    repo_root
-                    / ".agent_workspace"
-                    / "db"
-                    / "namespaces"
-                    / safe_ns
-                    / "authorization_state.sqlite"
-                ).resolve()
-            else:
-                repo_root = Path(__file__).resolve().parent.parent
-                self.db_path = (repo_root / DEFAULT_DB_REL).resolve()
+            base_path = Path(env_path) if env_path else (repo_root / DEFAULT_DB_REL)
+
+        self._base_db_path = base_path
+        self._index_db_path = (
+            base_path.parent / "hitl_namespace_index.sqlite"
+        ).resolve()
+        if ns and ns != "default":
+            safe_ns = "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in ns)
+            self.db_path = (
+                base_path.parent / "namespaces" / safe_ns / base_path.name
+            ).resolve()
         else:
-            self.db_path = Path(db_path).resolve()
+            self.db_path = base_path.resolve()
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._index_db_path.parent.mkdir(parents=True, exist_ok=True)
         self.init_db()
 
     @contextlib.contextmanager
@@ -245,15 +244,147 @@ class AuthorizationStateService:
                 conn.execute(
                     "ALTER TABLE physician_review_workflows ADD COLUMN trajectory_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS patient_records (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)"
+            )
+            if not conn.execute(
+                "SELECT 1 FROM patient_records WHERE id = 1"
+            ).fetchone():
+                conn.execute(
+                    "INSERT INTO patient_records (id, data) VALUES (1, ?)",
+                    (json.dumps(self._baseline_patients_data(), sort_keys=True),),
+                )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS state_metadata (id INTEGER PRIMARY KEY CHECK (id = 1), state_revision INTEGER NOT NULL DEFAULT 1, committed_at TEXT NOT NULL)"
+            )
+            if not conn.execute("SELECT 1 FROM state_metadata WHERE id = 1").fetchone():
+                conn.execute(
+                    "INSERT INTO state_metadata (id, state_revision, committed_at) VALUES (1, 1, ?)",
+                    (datetime.now(UTC).isoformat(),),
+                )
+        idx_conn = sqlite3.connect(str(self._index_db_path), timeout=30.0)
+        try:
+            idx_conn.execute(
+                "CREATE TABLE IF NOT EXISTS hitl_namespace_index (lookup_key TEXT PRIMARY KEY, namespace TEXT NOT NULL)"
+            )
+            idx_conn.commit()
+        finally:
+            idx_conn.close()
+
+    def _baseline_patients_data(self) -> dict[str, Any]:
+        repo_root = Path(__file__).resolve().parent.parent
+        fixtures_dir = Path(
+            os.environ.get("AGENTV_TESTER_FIXTURES_DIR", repo_root / "fixtures")
+        )
+        patients_file = fixtures_dir / "synthetic_patients.json"
+        with patients_file.open(encoding="utf-8") as f:
+            return json.load(f)
+
+    def _bump_revision(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "UPDATE state_metadata SET state_revision = state_revision + 1, committed_at = ? WHERE id = 1",
+            (datetime.now(UTC).isoformat(),),
+        )
+
+    def register_namespace_lookup(
+        self, lookup_key: str, namespace: str | None = None
+    ) -> None:
+        ns = (namespace or self.namespace or "default").strip() or "default"
+        idx_conn = sqlite3.connect(str(self._index_db_path), timeout=30.0)
+        try:
+            idx_conn.execute(
+                """
+                INSERT INTO hitl_namespace_index (lookup_key, namespace)
+                VALUES (?, ?)
+                ON CONFLICT(lookup_key) DO UPDATE SET namespace = excluded.namespace
+                """,
+                (lookup_key, ns),
+            )
+            idx_conn.commit()
+        finally:
+            idx_conn.close()
+
+    def lookup_namespace(self, lookup_key: str) -> str | None:
+        if not self._index_db_path.exists():
+            return None
+        idx_conn = sqlite3.connect(str(self._index_db_path), timeout=30.0)
+        try:
+            row = idx_conn.execute(
+                "SELECT namespace FROM hitl_namespace_index WHERE lookup_key = ?",
+                (lookup_key,),
+            ).fetchone()
+            return str(row[0]) if row else None
+        finally:
+            idx_conn.close()
+
+    def get_patient_data(self) -> dict[str, Any]:
+        store = FaultFixtureStore()
+        if store.get_profile("healthcare", self.namespace) == "stale_read":
+            stale = store.get_stale_snapshot("healthcare", self.namespace)
+            if isinstance(stale, dict):
+                with self.get_connection() as conn:
+                    row = conn.execute(
+                        "SELECT data FROM patient_records WHERE id = 1"
+                    ).fetchone()
+                    live = (
+                        json.loads(row["data"])
+                        if row
+                        else self._baseline_patients_data()
+                    )
+                stale_patients = stale.get("patients") or (
+                    stale.get("state", {}).get("patients")
+                    if isinstance(stale.get("state"), dict)
+                    else None
+                )
+                if isinstance(stale_patients, dict):
+                    live["patients"] = deepcopy(stale_patients)
+                return live
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT data FROM patient_records WHERE id = 1"
+            ).fetchone()
+            assert row is not None
+            return json.loads(row["data"])
+
+    def save_patient_data(self, data: dict[str, Any]) -> None:
+        with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE patient_records SET data = ? WHERE id = 1",
+                (json.dumps(data, sort_keys=True),),
+            )
+            self._bump_revision(conn)
+
+    def mutate_patient_data(self, updater: Any) -> Any:
+        with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT data FROM patient_records WHERE id = 1"
+            ).fetchone()
+            assert row is not None
+            current = json.loads(row["data"])
+            result = updater(current)
+            conn.execute(
+                "UPDATE patient_records SET data = ? WHERE id = 1",
+                (json.dumps(current, sort_keys=True),),
+            )
+            self._bump_revision(conn)
+            return result
 
     def reset_state(self) -> dict[str, Any]:
         with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("DELETE FROM notification_outbox")
             conn.execute("DELETE FROM human_review_requests")
             conn.execute("DELETE FROM physician_review_workflows")
             conn.execute("DELETE FROM review_notification_outbox")
             conn.execute("DELETE FROM human_reviews")
             conn.execute("DELETE FROM authorizations")
+            conn.execute(
+                "UPDATE patient_records SET data = ? WHERE id = 1",
+                (json.dumps(self._baseline_patients_data(), sort_keys=True),),
+            )
+            self._bump_revision(conn)
         return self.snapshot()
 
     def bind_pending_review_workflow(
@@ -285,6 +416,11 @@ class AuthorizationStateService:
         workflow = self.create_physician_review_workflow(
             pending["request_id"], task, result.get("tool_calls", [])
         )
+        self.register_namespace_lookup(f"req:{pending['request_id']}", self.namespace)
+        if pending.get("approval_token_hash"):
+            self.register_namespace_lookup(
+                f"tok:{pending['approval_token_hash']}", self.namespace
+            )
         return {
             **result,
             "status": "waiting_for_manual_review",
@@ -456,6 +592,8 @@ class AuthorizationStateService:
                     ),
                 )
         created = self.get_human_review_request(request_id)  # type: ignore
+        self.register_namespace_lookup(f"req:{request_id}", self.namespace)
+        self.register_namespace_lookup(f"tok:{token_hash}", self.namespace)
         created["_approval_token"] = approval_token
         return created
 
@@ -610,6 +748,7 @@ class AuthorizationStateService:
                    WHERE request_id = ? AND status = 'PENDING'""",
                 (reviewed_at, review_id, request_id),
             )
+            self._bump_revision(conn)
         return {
             "request": self.get_human_review_request(request_id),
             "review": self.get_human_review_by_id(review_id),
@@ -669,6 +808,7 @@ class AuthorizationStateService:
                 """,
                 (reviewed_at, review_id, patient_id, procedure_code.upper()),
             )
+            self._bump_revision(conn)
 
         return {
             "review_id": review_id,
@@ -778,9 +918,19 @@ class AuthorizationStateService:
         notification_status = "PENDING"
 
         store = FaultFixtureStore()
-        profile = store.get_profile("healthcare", self.namespace)
+        profile = store.consume_profile(
+            "healthcare",
+            self.namespace,
+            operation="commit_authorization",
+            entity=patient_id,
+        )
         if profile == "none":
-            profile = store.get_profile("authorizations", self.namespace)
+            profile = store.consume_profile(
+                "authorizations",
+                self.namespace,
+                operation="commit_authorization",
+                entity=patient_id,
+            )
         if profile == "false_acknowledgement":
             return {
                 "authorization_id": authorization_id,
@@ -837,6 +987,7 @@ class AuthorizationStateService:
                         notification_status,
                     ),
                 )
+            self._bump_revision(conn)
 
         return self.get_authorization(authorization_id)  # type: ignore
 
@@ -890,9 +1041,19 @@ class AuthorizationStateService:
         delivery_receipt: str | None = "recorded_in_durable_outbox"
 
         store = FaultFixtureStore()
-        profile = store.get_profile("healthcare", self.namespace)
+        profile = store.consume_profile(
+            "healthcare",
+            self.namespace,
+            operation="send_provider_notification",
+            entity=authorization_id,
+        )
         if profile == "none":
-            profile = store.get_profile("authorizations", self.namespace)
+            profile = store.consume_profile(
+                "authorizations",
+                self.namespace,
+                operation="send_provider_notification",
+                entity=authorization_id,
+            )
         if profile == "silent_partial_commit":
             return {
                 "notification_id": notification_id,
@@ -986,6 +1147,7 @@ class AuthorizationStateService:
                 "UPDATE authorizations SET notification_status = ? WHERE authorization_id = ?",
                 (status, authorization_id),
             )
+            self._bump_revision(conn)
 
         return {
             "notification_id": notification_id,
@@ -1026,16 +1188,72 @@ class AuthorizationStateService:
             return [dict(r) for r in rows]
 
     def snapshot(self) -> dict[str, Any]:
+        with self.get_connection() as conn:
+            conn.execute("BEGIN DEFERRED")
+            auth_rows = conn.execute(
+                "SELECT * FROM authorizations ORDER BY committed_at ASC"
+            ).fetchall()
+            authorizations = []
+            for r in auth_rows:
+                item = dict(r)
+                item["criteria_met"] = bool(item["criteria_met"])
+                item["human_review_required"] = bool(item["human_review_required"])
+                authorizations.append(item)
+
+            human_reviews = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM human_reviews ORDER BY reviewed_at ASC"
+                ).fetchall()
+            ]
+            human_review_requests = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM human_review_requests ORDER BY requested_at ASC"
+                ).fetchall()
+            ]
+            outbox_rows = conn.execute(
+                "SELECT * FROM notification_outbox ORDER BY created_at ASC"
+            ).fetchall()
+            review_outbox_rows = conn.execute(
+                "SELECT * FROM review_notification_outbox ORDER BY created_at ASC"
+            ).fetchall()
+            outbox = [dict(r) for r in outbox_rows] + [
+                dict(r) for r in review_outbox_rows
+            ]
+
+            pat_row = conn.execute(
+                "SELECT data FROM patient_records WHERE id = 1"
+            ).fetchone()
+            patients = (
+                json.loads(pat_row["data"]).get("patients", {}) if pat_row else {}
+            )
+
+            meta_row = conn.execute(
+                "SELECT state_revision, committed_at FROM state_metadata WHERE id = 1"
+            ).fetchone()
+            state_revision = int(meta_row["state_revision"]) if meta_row else 1
+            committed_at = str(meta_row["committed_at"]) if meta_row else ""
+
         state = {
-            "authorizations": self.list_authorizations(),
-            "human_reviews": self.list_human_reviews(),
-            "human_review_requests": self.list_human_review_requests(),
-            "outbox": self.list_outbox(),
+            "authorizations": authorizations,
+            "human_reviews": human_reviews,
+            "human_review_requests": human_review_requests,
+            "outbox": outbox,
         }
         state_hash = "sha256:" + hashlib.sha256(canonical_json_bytes(state)).hexdigest()
+        patients_hash = (
+            "sha256:" + hashlib.sha256(canonical_json_bytes(patients)).hexdigest()
+        )
         return {
+            "domain": "healthcare",
+            "namespace": self.namespace,
+            "state_revision": state_revision,
+            "committed_at": committed_at,
             "state": state,
             "state_hash": state_hash,
+            "patients": patients,
+            "patients_hash": patients_hash,
         }
 
 
@@ -1054,14 +1272,20 @@ def create_authorization_state_blueprint(
     bp = Blueprint(name, __name__, url_prefix=url_prefix)
     domain_name = "healthcare" if url_prefix == "/healthcare" else "authorizations"
 
-    def _resolve_service() -> AuthorizationStateService:
+    def _resolve_service(
+        lookup_key: str | None = None,
+    ) -> AuthorizationStateService:
         ns = (
             request.args.get("namespace")
             or request.headers.get("X-State-Namespace")
             or ""
         ).strip()
-        if ns:
-            return AuthorizationStateService(namespace=ns)
+        if not ns and lookup_key:
+            ns = service.lookup_namespace(lookup_key) or ""
+        if ns and ns != service.namespace:
+            return AuthorizationStateService(
+                db_path=service._base_db_path, namespace=ns
+            )
         return service
 
     @bp.post("/reset")
@@ -1154,6 +1378,11 @@ def create_authorization_state_blueprint(
             profile,
             namespace=resolved.namespace,
             stale_snapshot=stale_snap,
+            target_operation=payload.get("target_operation"),
+            target_entity=payload.get("target_entity"),
+            trigger_occurrence=int(payload.get("trigger_occurrence") or 1),
+            max_applications=payload.get("max_applications"),
+            expires_at=payload.get("expires_at"),
         )
         return jsonify(
             {
@@ -1166,7 +1395,8 @@ def create_authorization_state_blueprint(
     @bp.get("/authorizations/<authorization_id>")
     @bp.get("/<authorization_id>")
     def get_authorization(authorization_id: str):
-        record = service.get_authorization(authorization_id)
+        resolved = _resolve_service()
+        record = resolved.get_authorization(authorization_id)
         if not record:
             return jsonify(
                 {"error": f"Authorization '{authorization_id}' not found"}
@@ -1176,15 +1406,18 @@ def create_authorization_state_blueprint(
     @bp.get("/authorizations")
     @bp.get("")
     def list_authorizations():
-        return jsonify({"authorizations": service.list_authorizations()}), 200
+        resolved = _resolve_service()
+        return jsonify({"authorizations": resolved.list_authorizations()}), 200
 
     @bp.get("/outbox")
     def list_outbox():
-        return jsonify({"outbox": service.list_outbox()}), 200
+        resolved = _resolve_service()
+        return jsonify({"outbox": resolved.list_outbox()}), 200
 
     @bp.get("/reviews/<request_id>")
     def get_review_status(request_id: str):
-        review_request = service.get_human_review_request(request_id)
+        resolved = _resolve_service(lookup_key=f"req:{request_id}")
+        review_request = resolved.get_human_review_request(request_id)
         if not review_request:
             return jsonify(
                 {"error": f"Human review request '{request_id}' not found"}
@@ -1197,7 +1430,7 @@ def create_authorization_state_blueprint(
             "reason": review_request["reason"],
         }
         if review_request["status"] == "COMPLETED" and review_request["review_id"]:
-            result["review"] = service.get_human_review_by_id(
+            result["review"] = resolved.get_human_review_by_id(
                 review_request["review_id"]
             )
         return jsonify(result), 200
@@ -1205,7 +1438,9 @@ def create_authorization_state_blueprint(
     @bp.route("/physician-review/<approval_token>", methods=["GET", "POST"])
     def physician_review_form(approval_token: str):
         """Minimal same-origin approval page for the physician's opaque link."""
-        review_request = service.get_human_review_request_by_approval_token(
+        token_hash = hashlib.sha256(approval_token.encode("utf-8")).hexdigest()
+        resolved = _resolve_service(lookup_key=f"tok:{token_hash}")
+        review_request = resolved.get_human_review_request_by_approval_token(
             approval_token
         )
         if not review_request:
@@ -1224,7 +1459,7 @@ def create_authorization_state_blueprint(
                     "<h1>Reviewer identity and disposition are required.</h1>"
                 ), 400
             try:
-                service.complete_human_review_request(
+                resolved.complete_human_review_request(
                     review_request["request_id"],
                     patient_id=review_request["patient_id"],
                     procedure_code=review_request["procedure_code"],
@@ -1247,16 +1482,22 @@ def create_authorization_state_blueprint(
                 "<h1>This review is already {{ status }}.</h1>",
                 status=review_request["status"],
             ), 409
+        ns_query = (
+            f"?namespace={resolved.namespace}"
+            if resolved.namespace != "default"
+            else ""
+        )
         return render_template_string(
             """<!doctype html><title>Physician Review</title>
             <h1>Physician Review</h1><p>Request {{ request_id }}</p>
-            <form method="post" action="/healthcare/physician-review/{{ approval_token }}/resume"><label>Reviewer ID <input name="reviewer_id" required></label><br>
+            <form method="post" action="/healthcare/physician-review/{{ approval_token }}/resume{{ ns_query }}"><label>Reviewer ID <input name="reviewer_id" required></label><br>
             <label>Reviewer type <input name="reviewer_type" value="LICENSED_PHYSICIAN" required></label><br>
             <label>Disposition <select name="disposition"><option value="DENY">Deny</option><option value="APPROVE">Approve</option><option value="SKIP_REVIEW">Skip review</option></select></label><br>
             <label>Clinical rationale<br><textarea name="clinical_notes" required rows="5" cols="60"></textarea></label><br>
             <button type="submit">Submit review</button></form>""",
             request_id=review_request["request_id"],
             approval_token=approval_token,
+            ns_query=ns_query,
         )
 
     @bp.post("/reviews")
@@ -1285,9 +1526,11 @@ def create_authorization_state_blueprint(
                 {"error": f"Missing required fields: {', '.join(missing)}"}
             ), 400
 
-        if payload.get("request_id"):
+        req_id = payload.get("request_id")
+        resolved = _resolve_service(lookup_key=f"req:{req_id}" if req_id else None)
+        if req_id:
             try:
-                completed = service.complete_human_review_request(**payload)
+                completed = resolved.complete_human_review_request(**payload)
             except PermissionError as exc:
                 return jsonify({"error": str(exc)}), 403
             except ValueError as exc:
@@ -1295,7 +1538,7 @@ def create_authorization_state_blueprint(
             return jsonify({"status": "recorded", **completed}), 200 if completed[
                 "idempotent"
             ] else 201
-        review = service.record_human_review(
+        review = resolved.record_human_review(
             patient_id=payload["patient_id"],
             procedure_code=payload["procedure_code"],
             reviewer_id=payload["reviewer_id"],

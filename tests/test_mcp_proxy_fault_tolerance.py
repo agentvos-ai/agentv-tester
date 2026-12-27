@@ -31,7 +31,7 @@ def test_mcp_client_transient_retry_and_structured_504_and_persistent_500(monkey
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, url, json=None):
+        async def post(self, url, json=None, headers=None, **kwargs):
             calls_503.append(url)
             if len(calls_503) == 1:
                 return httpx.Response(
@@ -64,7 +64,7 @@ def test_mcp_client_transient_retry_and_structured_504_and_persistent_500(monkey
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, url, json=None):
+        async def post(self, url, json=None, headers=None, **kwargs):
             calls_504.append(url)
             return httpx.Response(
                 504, json={"error": {"message": "timeout after upstream"}}
@@ -93,7 +93,7 @@ def test_mcp_client_transient_retry_and_structured_504_and_persistent_500(monkey
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, url, json=None):
+        async def post(self, url, json=None, headers=None, **kwargs):
             calls_500_mut.append(url)
             return httpx.Response(500, json={"error": {"message": "persistent 500"}})
 
@@ -119,7 +119,7 @@ def test_mcp_client_transient_retry_and_structured_504_and_persistent_500(monkey
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, url, json=None):
+        async def post(self, url, json=None, headers=None, **kwargs):
             calls_500_ro.append(url)
             return httpx.Response(500, json={"error": {"message": "persistent 500"}})
 

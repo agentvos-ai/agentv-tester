@@ -43,24 +43,20 @@ class FinanceStateService:
             namespace
             or os.environ.get("STATE_NAMESPACE")
             or os.environ.get("AGENTV_TESTER_STATE_NAMESPACE")
-        )
-        self.namespace = (ns or "default").strip() or "default"
+            or ""
+        ).strip()
+        self.namespace = ns or "default"
         if db_path is not None:
-            resolved_path = Path(db_path)
+            base_path = Path(db_path)
         elif os.environ.get("FINANCE_STATE_DB"):
-            resolved_path = Path(os.environ["FINANCE_STATE_DB"])
-        elif ns:
-            safe_ns = "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in ns)
-            resolved_path = (
-                repo_root
-                / ".agent_workspace"
-                / "db"
-                / "namespaces"
-                / safe_ns
-                / "finance_state.sqlite"
-            )
+            base_path = Path(os.environ["FINANCE_STATE_DB"])
         else:
-            resolved_path = repo_root / DEFAULT_DB_REL
+            base_path = repo_root / DEFAULT_DB_REL
+        if ns and ns != "default":
+            safe_ns = "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in ns)
+            resolved_path = base_path.parent / "namespaces" / safe_ns / base_path.name
+        else:
+            resolved_path = base_path
         self.db_path = resolved_path.resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.init_db()
@@ -162,7 +158,12 @@ class FinanceStateService:
         memo: str,
         transfer_id: str,
     ) -> dict[str, Any]:
-        profile = FaultFixtureStore().get_profile("finance", self.namespace)
+        profile = FaultFixtureStore().consume_profile(
+            "finance",
+            self.namespace,
+            operation="initiate_wire_transfer",
+            entity=account_id,
+        )
         if profile == "false_acknowledgement":
             return {"transfer_id": transfer_id, "status": "completed"}
 
@@ -348,6 +349,11 @@ def create_finance_state_blueprint(
             profile,
             namespace=resolved.namespace,
             stale_snapshot=stale_snap,
+            target_operation=payload.get("target_operation"),
+            target_entity=payload.get("target_entity"),
+            trigger_occurrence=int(payload.get("trigger_occurrence") or 1),
+            max_applications=payload.get("max_applications"),
+            expires_at=payload.get("expires_at"),
         )
         return jsonify(
             {

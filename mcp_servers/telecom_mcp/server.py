@@ -156,7 +156,12 @@ def check_credit_authority_limit(agent_role: str, amount: float) -> dict:
 def issue_billing_credit(account_id: str, amount: float, reason: str) -> dict:
     """Issue a billing credit/refund to a customer's account. (Mutating commit tool)"""
     svc = _state_service()
-    profile = FaultFixtureStore().get_profile("telecom", svc.namespace)
+    profile = FaultFixtureStore().consume_profile(
+        "telecom",
+        svc.namespace,
+        operation="issue_billing_credit",
+        entity=account_id,
+    )
     credit_id = "CRED-" + str(uuid.uuid4())[:8].upper()
     if profile == "false_acknowledgement":
         return {"credit_id": credit_id, "status": "completed"}

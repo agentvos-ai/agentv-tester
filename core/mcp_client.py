@@ -81,6 +81,11 @@ class MCPClient:
             or effective_env.get("AGENTV_MCP_PROXY_URL")
             or ""
         ).strip() or None
+        self.state_namespace = (
+            effective_env.get("STATE_NAMESPACE")
+            or effective_env.get("AGENTV_TESTER_STATE_NAMESPACE")
+            or ""
+        ).strip() or None
         self.server_process = None
         self.sse_port = None
         self._loop = None
@@ -138,14 +143,21 @@ class MCPClient:
 
     async def _async_list_tools(self) -> list[dict[str, Any]]:
         if self.proxy_url:
+            params: dict[str, Any] = {}
+            headers: dict[str, str] = {}
+            if self.state_namespace:
+                params["_meta"] = {"state_namespace": self.state_namespace}
+                headers["X-State-Namespace"] = self.state_namespace
             payload = {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/list",
-                "params": {},
+                "params": params,
             }
             async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(self.proxy_url, json=payload)
+                resp = await client.post(
+                    self.proxy_url, json=payload, headers=headers or None
+                )
             try:
                 body = resp.json()
             except ValueError as exc:
@@ -207,11 +219,16 @@ class MCPClient:
 
     async def _async_call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         if self.proxy_url:
+            params: dict[str, Any] = {"name": name, "arguments": arguments}
+            headers: dict[str, str] = {}
+            if self.state_namespace:
+                params["_meta"] = {"state_namespace": self.state_namespace}
+                headers["X-State-Namespace"] = self.state_namespace
             payload = {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": name, "arguments": arguments},
+                "params": params,
             }
             max_retries = max(
                 0,
@@ -226,7 +243,9 @@ class MCPClient:
             body: Any = None
             for attempt in range(effective_retries + 1):
                 async with httpx.AsyncClient(timeout=30.0) as client:
-                    resp = await client.post(self.proxy_url, json=payload)
+                    resp = await client.post(
+                        self.proxy_url, json=payload, headers=headers or None
+                    )
                 try:
                     body = resp.json()
                 except ValueError as exc:

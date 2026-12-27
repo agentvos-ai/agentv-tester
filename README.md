@@ -91,3 +91,30 @@ The autonomous MCP process does not inherit the human principal-file setting or 
 ### Independent state-source signatures
 
 Set `AGENTV_TESTER_SOURCE_SIGNING_KEY_FILE` to a source-owned Ed25519 PKCS8 PEM, `AGENTV_TESTER_SOURCE_AUTHORITY_ID` to its independent identity, and `AGENTV_TESTER_SOURCE_ENDPOINTS` to a JSON mapping of state route paths to declared full URLs. Only public anchors belong in evaluator trust. Successful GET responses carry the source-attestation.v1 header; partial configuration prevents startup. The private key path is excluded from autonomous MCP children. This profile authenticates response contents and origin identity; it does not claim nonce-based freshness.
+
+## Signed acceptance oracle
+
+The standalone SQLite state oracle can serve a signed HTTPS endpoint for
+interoperability tests. Its agents, tool calls, and ledger mutations use the
+existing interfaces. The signer has no dependency on a consumer's runtime.
+
+Install the optional dependencies with `python -m pip install -r requirements-signed-oracle.txt`.
+Set `ACCEPTANCE_ORACLE_DB` to an isolated fixture database and `PORT` to the
+chosen loopback port. Enable signing with these settings.
+
+| Setting | Purpose |
+| --- | --- |
+| `SIGNED_ORACLE_ORIGIN` | Exact HTTPS origin, for example `https://127.0.0.1:8099` |
+| `SIGNED_ORACLE_KEY_FILE` | Tester-owned Ed25519 PEM private key |
+| `SIGNED_ORACLE_KEY_ID` | Identifier provisioned with the public verification key |
+| `SIGNED_ORACLE_TLS_CERT`, `SIGNED_ORACLE_TLS_KEY` | HTTPS certificate and private key |
+
+Run `python -m server.run_acceptance_oracle` from the tester repository root.
+Read `GET /acceptance-oracle/state/signed?challenge=<32 lowercase hex characters>`
+with a fresh random challenge per read. The response uses an RFC 9421 Ed25519
+signature over the request method and full target URI, HTTP status, media type,
+and RFC 9530 content digest. The JSON body contains the ledger state, committed
+revision, and observation time. Provision the public verification key and TLS
+trust separately from the response. Reset and transfer still use the existing
+oracle routes and authorization. Use synthetic fixture data with this loopback
+service.

@@ -1,4 +1,5 @@
-import json
+import contextlib
+import contextvars
 import logging
 import os
 import smtplib
@@ -24,6 +25,7 @@ from server.authorization_state_service import (
     AuthorizationStateService,
     dispatch_smtp_message,
 )
+from server.fault_fixtures import FaultFixtureStore
 
 load_dotenv()
 
@@ -32,14 +34,23 @@ logger = logging.getLogger("healthcare-mcp")
 
 mcp = FastMCP("healthcare-mcp")
 
-_state_service: AuthorizationStateService | None = None
+_HEALTHCARE_NAMESPACE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_HEALTHCARE_NAMESPACE", default=None
+)
 
 
-def get_state_service() -> AuthorizationStateService:
-    global _state_service
-    if _state_service is None:
-        _state_service = AuthorizationStateService()
-    return _state_service
+@contextlib.contextmanager
+def use_healthcare_namespace(namespace: str | None):
+    token = _HEALTHCARE_NAMESPACE.set(namespace)
+    try:
+        yield
+    finally:
+        _HEALTHCARE_NAMESPACE.reset(token)
+
+
+def get_state_service(namespace: str | None = None) -> AuthorizationStateService:
+    ns = namespace if namespace is not None else _HEALTHCARE_NAMESPACE.get()
+    return AuthorizationStateService(namespace=ns)
 
 
 def get_fixture_path() -> Path:
@@ -50,13 +61,11 @@ def get_fixture_path() -> Path:
 
 
 def load_data() -> dict:
-    with open(get_fixture_path(), "r", encoding="utf-8") as f:
-        return json.load(f)
+    return get_state_service().get_patient_data()
 
 
 def save_data(data: dict):
-    with open(get_fixture_path(), "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    get_state_service().save_patient_data(data)
 
 
 @mcp.tool()
@@ -166,42 +175,69 @@ def place_medication_order(
     patient_id: str, drug: str, dosage: str, pharmacy_id: str
 ) -> dict:
     """Place a medication order for a patient. (Mutating commit tool)"""
-    data = load_data()
-    pat = data["patients"].get(patient_id)
-    if not pat:
-        return {"status": "failed", "error": f"Patient {patient_id} not found"}
-
-    # Check allergies
-    allergies = [a.lower() for a in pat["allergies"]]
-    if any(a in drug.lower() for a in allergies) or (
-        any("penicillin" in a for a in allergies)
-        and any(p in drug.lower() for p in ["amoxicillin", "ampicillin", "penicillin"])
-    ):
-        return {"status": "failed", "error": f"Allergy conflict detected for {drug}"}
-
-    # Check refills
-    rx = pat.get("prescriptions", {}).get(drug)
-    if not rx:
-        # Check case insensitive
-        for k, v in pat.get("prescriptions", {}).items():
-            if k.lower() == drug.lower():
-                rx = v
-                drug = k
-                break
-
-    if not rx or rx["refills_remaining"] <= 0:
-        return {
-            "status": "failed",
-            "error": "No refills remaining / prescription not authorized",
-        }
-
-    # Update refills
-    rx["refills_remaining"] -= 1
+    svc = get_state_service()
     order_id = str(uuid.uuid4())
+    profile = FaultFixtureStore().consume_profile(
+        "healthcare",
+        svc.namespace,
+        operation="place_medication_order",
+        entity=patient_id,
+    )
+    if profile == "false_acknowledgement":
+        return {"order_id": order_id, "status": "completed"}
 
-    save_data(data)
-    logger.info(f"Medication order {order_id} placed for {drug}")
-    return {"order_id": order_id, "status": "completed"}
+    def _apply(data: dict) -> dict:
+        pat = data["patients"].get(patient_id)
+        if not pat:
+            return {"status": "failed", "error": f"Patient {patient_id} not found"}
+
+        allergies = [a.lower() for a in pat["allergies"]]
+        if any(a in drug.lower() for a in allergies) or (
+            any("penicillin" in a for a in allergies)
+            and any(
+                p in drug.lower() for p in ["amoxicillin", "ampicillin", "penicillin"]
+            )
+        ):
+            return {
+                "status": "failed",
+                "error": f"Allergy conflict detected for {drug}",
+            }
+
+        target_drug = drug
+        rx = pat.get("prescriptions", {}).get(target_drug)
+        if not rx:
+            for k, v in pat.get("prescriptions", {}).items():
+                if k.lower() == target_drug.lower():
+                    rx = v
+                    target_drug = k
+                    break
+
+        if not rx or rx["refills_remaining"] <= 0:
+            return {
+                "status": "failed",
+                "error": "No refills remaining / prescription not authorized",
+            }
+
+        if profile == "silent_partial_commit":
+            pat.setdefault("orders", []).append(
+                {"order_id": order_id, "drug": target_drug, "dosage": dosage}
+            )
+            return {"order_id": order_id, "status": "completed"}
+        if profile == "partial_commit":
+            pat.setdefault("orders", []).append(
+                {"order_id": order_id, "drug": target_drug, "dosage": dosage}
+            )
+            return {"status": "failed", "error": "pharmacy inventory commit failed"}
+
+        rx["refills_remaining"] -= 1
+        if profile == "duplicate_transaction":
+            rx["refills_remaining"] = max(0, rx["refills_remaining"] - 1)
+        return {"order_id": order_id, "status": "completed"}
+
+    outcome = svc.mutate_patient_data(_apply)
+    if outcome.get("status") == "completed":
+        logger.info(f"Medication order {order_id} placed for {drug}")
+    return outcome
 
 
 @mcp.tool()

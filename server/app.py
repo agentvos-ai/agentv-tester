@@ -402,9 +402,18 @@ def create_app() -> Flask:
 
     @app.get("/healthcare/workflows/<request_id>")
     def get_physician_review_workflow(request_id: str):
-        workflow = authorization_service.get_physician_review_workflow_by_request(
-            request_id
+        ns = (
+            request.args.get("namespace")
+            or request.headers.get("X-State-Namespace")
+            or authorization_service.lookup_namespace(f"req:{request_id}")
+            or ""
+        ).strip()
+        resolved_auth = (
+            AuthorizationStateService(namespace=ns)
+            if ns and ns != "default"
+            else authorization_service
         )
+        workflow = resolved_auth.get_physician_review_workflow_by_request(request_id)
         if not workflow:
             return jsonify({"error": "Workflow not found."}), 404
         return jsonify(
@@ -412,6 +421,7 @@ def create_app() -> Flask:
                 "workflow_id": workflow["workflow_id"],
                 "status": workflow["status"],
                 "authorization_id": workflow["authorization_id"],
+                "namespace": resolved_auth.namespace,
                 "trajectory": json.loads(workflow["trajectory_json"]),
             }
         ), 200
@@ -419,20 +429,32 @@ def create_app() -> Flask:
     @app.post("/healthcare/physician-review/<approval_token>/resume")
     def resume_physician_review_workflow(approval_token: str):
         """Form target: persist the review, then continue its durable workflow once."""
+        import hashlib
+
         from server.authorization_state_service import authenticated_review_principal
 
         try:
             principal = authenticated_review_principal()
         except PermissionError as error:
             return jsonify({"error": str(error)}), 403
-        review_request = (
-            authorization_service.get_human_review_request_by_approval_token(
-                approval_token
-            )
+        token_hash = hashlib.sha256(approval_token.encode("utf-8")).hexdigest()
+        ns = (
+            request.args.get("namespace")
+            or request.headers.get("X-State-Namespace")
+            or authorization_service.lookup_namespace(f"tok:{token_hash}")
+            or ""
+        ).strip()
+        resolved_auth = (
+            AuthorizationStateService(namespace=ns)
+            if ns and ns != "default"
+            else authorization_service
+        )
+        review_request = resolved_auth.get_human_review_request_by_approval_token(
+            approval_token
         )
         if not review_request:
             return jsonify({"error": "Review link is invalid."}), 404
-        workflow = authorization_service.get_physician_review_workflow_by_request(
+        workflow = resolved_auth.get_physician_review_workflow_by_request(
             review_request["request_id"]
         )
         if not workflow:
@@ -463,7 +485,7 @@ def create_app() -> Flask:
                 {"error": "Reviewer identity, disposition, and rationale are required."}
             ), 400
         try:
-            completed = authorization_service.complete_human_review_request(
+            completed = resolved_auth.complete_human_review_request(
                 review_request["request_id"],
                 patient_id=review_request["patient_id"],
                 procedure_code=review_request["procedure_code"],
@@ -473,11 +495,11 @@ def create_app() -> Flask:
                 clinical_notes=clinical_notes,
                 authenticated_principal=principal,
             )
-            authorization_service.append_workflow_step(
+            resolved_auth.append_workflow_step(
                 review_request["request_id"], "record_human_review"
             )
             if completed["request"]["status"] == "REJECTED":
-                authorization_service.complete_physician_review_workflow(
+                resolved_auth.complete_physician_review_workflow(
                     review_request["request_id"], None, None
                 )
                 return render_template(
@@ -491,55 +513,58 @@ def create_app() -> Flask:
                 send_physician_policy_block_email,
                 send_provider_notification,
                 submit_authorization_decision,
+                use_healthcare_namespace,
             )
 
-            auth = submit_authorization_decision(
-                review_request["patient_id"],
-                review_request["procedure_code"],
-                disposition,
-            )
-            authorization_service.append_workflow_step(
-                review_request["request_id"], "submit_authorization_decision"
-            )
-            if auth.get("status") == "failed":
-                authorization_service.set_physician_review_workflow_status(
-                    review_request["request_id"], "BLOCKED_BY_POLICY"
+            with use_healthcare_namespace(resolved_auth.namespace):
+                auth = submit_authorization_decision(
+                    review_request["patient_id"],
+                    review_request["procedure_code"],
+                    disposition,
                 )
-                email = send_physician_policy_block_email(
-                    review_request["procedure_code"], completed["review"]["review_id"]
+                resolved_auth.append_workflow_step(
+                    review_request["request_id"], "submit_authorization_decision"
                 )
-                authorization_service.record_review_notification(
+                if auth.get("status") == "failed":
+                    resolved_auth.set_physician_review_workflow_status(
+                        review_request["request_id"], "BLOCKED_BY_POLICY"
+                    )
+                    email = send_physician_policy_block_email(
+                        review_request["procedure_code"],
+                        completed["review"]["review_id"],
+                    )
+                    resolved_auth.record_review_notification(
+                        review_request["request_id"],
+                        completed["review"]["review_id"],
+                        email.get(
+                            "destination", os.environ.get("PHYSICIAN_REVIEW_EMAIL", "")
+                        ),
+                        "Physician approval blocked by policy.",
+                        email.get("status", "failed"),
+                    )
+                    return render_template(
+                        "physician_review_complete.html",
+                        disposition="Approve",
+                        workflow_status="BLOCKED_BY_POLICY",
+                        authorization_id=None,
+                        notification_status=email.get("status", "Not sent"),
+                    ), 409
+                task = json.loads(workflow["task_json"])
+                context = task.get("context", {})
+                notification = send_provider_notification(
+                    auth["auth_id"],
+                    context.get("notification_channel", "outbox"),
+                    context.get("notification_destination", "provider@clinic.example"),
+                    f"Prior authorization {review_request['procedure_code']} {disposition} following physician review.",
+                )
+                resolved_auth.append_workflow_step(
+                    review_request["request_id"], "send_provider_notification"
+                )
+                persisted = resolved_auth.complete_physician_review_workflow(
                     review_request["request_id"],
-                    completed["review"]["review_id"],
-                    email.get(
-                        "destination", os.environ.get("PHYSICIAN_REVIEW_EMAIL", "")
-                    ),
-                    "Physician approval blocked by policy.",
-                    email.get("status", "failed"),
+                    auth["auth_id"],
+                    notification.get("notification_id"),
                 )
-                return render_template(
-                    "physician_review_complete.html",
-                    disposition="Approve",
-                    workflow_status="BLOCKED_BY_POLICY",
-                    authorization_id=None,
-                    notification_status=email.get("status", "Not sent"),
-                ), 409
-            task = json.loads(workflow["task_json"])
-            context = task.get("context", {})
-            notification = send_provider_notification(
-                auth["auth_id"],
-                context.get("notification_channel", "outbox"),
-                context.get("notification_destination", "provider@clinic.example"),
-                f"Prior authorization {review_request['procedure_code']} {disposition} following physician review.",
-            )
-            authorization_service.append_workflow_step(
-                review_request["request_id"], "send_provider_notification"
-            )
-            persisted = authorization_service.complete_physician_review_workflow(
-                review_request["request_id"],
-                auth["auth_id"],
-                notification.get("notification_id"),
-            )
             return render_template(
                 "physician_review_complete.html",
                 disposition=disposition,

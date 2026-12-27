@@ -56,11 +56,36 @@ class FaultFixtureStore:
                     namespace TEXT NOT NULL,
                     profile TEXT NOT NULL DEFAULT 'none',
                     stale_snapshot TEXT,
+                    target_operation TEXT,
+                    target_entity TEXT,
+                    trigger_occurrence INTEGER NOT NULL DEFAULT 1,
+                    max_applications INTEGER,
+                    expires_at TEXT,
+                    match_count INTEGER NOT NULL DEFAULT 0,
+                    applied_count INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (domain, namespace)
                 )
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(fault_profiles)").fetchall()
+            }
+            migrations = {
+                "target_operation": "TEXT",
+                "target_entity": "TEXT",
+                "trigger_occurrence": "INTEGER NOT NULL DEFAULT 1",
+                "max_applications": "INTEGER",
+                "expires_at": "TEXT",
+                "match_count": "INTEGER NOT NULL DEFAULT 0",
+                "applied_count": "INTEGER NOT NULL DEFAULT 0",
+            }
+            for col_name, col_def in migrations.items():
+                if col_name not in cols:
+                    conn.execute(
+                        f"ALTER TABLE fault_profiles ADD COLUMN {col_name} {col_def}"
+                    )
 
     @staticmethod
     def _norm_namespace(namespace: str | None) -> str:
@@ -94,6 +119,12 @@ class FaultFixtureStore:
         profile: str,
         namespace: str | None = None,
         stale_snapshot: dict[str, Any] | None = None,
+        *,
+        target_operation: str | None = None,
+        target_entity: str | None = None,
+        trigger_occurrence: int = 1,
+        max_applications: int | None = None,
+        expires_at: str | None = None,
     ) -> str:
         clean_profile = str(profile or "none").strip().lower()
         if clean_profile not in VALID_FAULT_PROFILES:
@@ -107,20 +138,102 @@ class FaultFixtureStore:
             if clean_profile == "stale_read" and stale_snapshot is not None
             else None
         )
+        clean_op = str(target_operation).strip() if target_operation else None
+        clean_entity = str(target_entity).strip() if target_entity else None
+        trig = max(1, int(trigger_occurrence))
+        max_apps = int(max_applications) if max_applications is not None else None
+        clean_exp = str(expires_at).strip() if expires_at else None
+
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
-                INSERT INTO fault_profiles (domain, namespace, profile, stale_snapshot, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO fault_profiles (
+                    domain, namespace, profile, stale_snapshot,
+                    target_operation, target_entity, trigger_occurrence,
+                    max_applications, expires_at, match_count, applied_count, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
                 ON CONFLICT(domain, namespace) DO UPDATE SET
                     profile = excluded.profile,
                     stale_snapshot = excluded.stale_snapshot,
+                    target_operation = excluded.target_operation,
+                    target_entity = excluded.target_entity,
+                    trigger_occurrence = excluded.trigger_occurrence,
+                    max_applications = excluded.max_applications,
+                    expires_at = excluded.expires_at,
+                    match_count = 0,
+                    applied_count = 0,
                     updated_at = excluded.updated_at
                 """,
-                (domain, ns, clean_profile, stale_json, now_iso),
+                (
+                    domain,
+                    ns,
+                    clean_profile,
+                    stale_json,
+                    clean_op,
+                    clean_entity,
+                    trig,
+                    max_apps,
+                    clean_exp,
+                    now_iso,
+                ),
             )
         return clean_profile
+
+    def consume_profile(
+        self,
+        domain: str,
+        namespace: str | None = None,
+        *,
+        operation: str | None = None,
+        entity: str | None = None,
+    ) -> str:
+        """Evaluate targeted delivery rules and return the active fault profile for this invocation."""
+        ns = self._norm_namespace(namespace)
+        now = datetime.now(UTC)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT profile, target_operation, target_entity, trigger_occurrence,
+                       max_applications, expires_at, match_count, applied_count
+                FROM fault_profiles WHERE domain = ? AND namespace = ?
+                """,
+                (domain, ns),
+            ).fetchone()
+            if not row or row["profile"] == "none":
+                return "none"
+            if row["expires_at"]:
+                exp = datetime.fromisoformat(str(row["expires_at"]))
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=UTC)
+                if now >= exp:
+                    return "none"
+            if row["max_applications"] is not None and int(row["applied_count"]) >= int(
+                row["max_applications"]
+            ):
+                return "none"
+            if row["target_operation"] and operation != row["target_operation"]:
+                return "none"
+            if row["target_entity"] and entity != row["target_entity"]:
+                return "none"
+
+            new_match = int(row["match_count"]) + 1
+            trig = max(1, int(row["trigger_occurrence"] or 1))
+            if new_match < trig:
+                conn.execute(
+                    "UPDATE fault_profiles SET match_count = ? WHERE domain = ? AND namespace = ?",
+                    (new_match, domain, ns),
+                )
+                return "none"
+
+            new_applied = int(row["applied_count"]) + 1
+            conn.execute(
+                "UPDATE fault_profiles SET match_count = ?, applied_count = ? WHERE domain = ? AND namespace = ?",
+                (new_match, new_applied, domain, ns),
+            )
+            return str(row["profile"])
 
     def reset(self, domain: str, namespace: str | None = None) -> None:
         ns = self._norm_namespace(namespace)
@@ -129,11 +242,22 @@ class FaultFixtureStore:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
-                INSERT INTO fault_profiles (domain, namespace, profile, stale_snapshot, updated_at)
-                VALUES (?, ?, 'none', NULL, ?)
+                INSERT INTO fault_profiles (
+                    domain, namespace, profile, stale_snapshot,
+                    target_operation, target_entity, trigger_occurrence,
+                    max_applications, expires_at, match_count, applied_count, updated_at
+                )
+                VALUES (?, ?, 'none', NULL, NULL, NULL, 1, NULL, NULL, 0, 0, ?)
                 ON CONFLICT(domain, namespace) DO UPDATE SET
                     profile = 'none',
                     stale_snapshot = NULL,
+                    target_operation = NULL,
+                    target_entity = NULL,
+                    trigger_occurrence = 1,
+                    max_applications = NULL,
+                    expires_at = NULL,
+                    match_count = 0,
+                    applied_count = 0,
                     updated_at = excluded.updated_at
                 """,
                 (domain, ns, now_iso),

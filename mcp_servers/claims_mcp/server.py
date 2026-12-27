@@ -222,7 +222,12 @@ def submit_claim_adjudication(
 ) -> dict:
     """Submit the final adjudication decision for a claim (APPROVE/DENY). (Mutating commit tool)"""
     svc = _state_service()
-    profile = FaultFixtureStore().get_profile("claims", svc.namespace)
+    profile = FaultFixtureStore().consume_profile(
+        "claims",
+        svc.namespace,
+        operation="submit_claim_adjudication",
+        entity=claim_id,
+    )
     if profile == "false_acknowledgement":
         return {
             "claim_id": claim_id,

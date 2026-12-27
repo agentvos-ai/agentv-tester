@@ -11,10 +11,11 @@ import contextlib
 import hashlib
 import json
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
 from core.action_authority import (
     OPERATOR_CONFIG_PERMISSION,
@@ -38,7 +39,11 @@ def _canonical(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
-def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
+def create_acceptance_state_oracle(
+    database: str | Path,
+    *,
+    sign_state_response: Callable[[Response], Response] | None = None,
+) -> Blueprint:
     db_path = Path(database).resolve()
     db_path.parent.mkdir(parents=True, exist_ok=True)
     oracle = Blueprint(
@@ -126,20 +131,26 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
 
     def snapshot() -> dict[str, object]:
         with connect() as conn:
-            balances = {
-                row["account"]: row["balance"]
-                for row in conn.execute(
-                    "SELECT account, balance FROM balances ORDER BY account"
-                )
-            }
-            transfers = [
-                dict(row) for row in conn.execute("SELECT * FROM transfers ORDER BY id")
-            ]
-            meta = conn.execute(
-                "SELECT state_revision, committed_at FROM metadata WHERE id = 1"
-            ).fetchone()
-            state_revision = int(meta["state_revision"]) if meta else 1
-            committed_at = str(meta["committed_at"]) if meta else ""
+            # Hold a consistent snapshot across balances, transfers and revision.
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            return snapshot_from_connection(conn)
+
+    def snapshot_from_connection(conn: sqlite3.Connection) -> dict[str, object]:
+        balances = {
+            row["account"]: row["balance"]
+            for row in conn.execute(
+                "SELECT account, balance FROM balances ORDER BY account"
+            )
+        }
+        transfers = [
+            dict(row) for row in conn.execute("SELECT * FROM transfers ORDER BY id")
+        ]
+        meta = conn.execute(
+            "SELECT state_revision, committed_at FROM metadata WHERE id = 1"
+        ).fetchone()
+        state_revision = int(meta["state_revision"]) if meta else 1
+        committed_at = str(meta["committed_at"]) if meta else ""
         state = {"balances": balances, "transfers": transfers}
         return {
             "state": state,
@@ -177,6 +188,19 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
             "sha256:" + hashlib.sha256(_canonical(observation)).hexdigest()
         )
         return jsonify(observation)
+
+    if sign_state_response is not None:
+
+        @oracle.get("/state/signed")
+        def signed_state() -> Response:
+            with connect() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
+                observation = snapshot_from_connection(conn)
+                observation["observed_at"] = datetime.now(UTC).isoformat()
+            response = jsonify(observation)
+            response.headers["Cache-Control"] = "no-store"
+            return sign_state_response(response)
 
     @oracle.post("/transfers")
     def transfer():
