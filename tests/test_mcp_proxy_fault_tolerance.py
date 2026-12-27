@@ -80,10 +80,10 @@ def test_mcp_client_transient_retry_and_structured_504_and_persistent_500(monkey
     assert parsed_504["status"] == 504
     assert parsed_504["ambiguous_commit"] is True
 
-    # 3. Persistent 500 exhausts retries and returns structured fail-closed payload
-    calls_500 = []
+    # 3. Mutating tool on 500 NEVER retries and returns ambiguous_commit=True
+    calls_500_mut = []
 
-    class _MockAsyncClient500:
+    class _MockAsyncClient500Mut:
         def __init__(self, *args, **kwargs):
             pass
 
@@ -94,16 +94,42 @@ def test_mcp_client_transient_retry_and_structured_504_and_persistent_500(monkey
             return False
 
         async def post(self, url, json=None):
-            calls_500.append(url)
+            calls_500_mut.append(url)
             return httpx.Response(500, json={"error": {"message": "persistent 500"}})
 
-    with patch("core.mcp_client.httpx.AsyncClient", _MockAsyncClient500):
-        res_500 = asyncio.run(client._async_call_tool("send_notification", {}))
-    assert len(calls_500) == 2
-    parsed_500 = json.loads(res_500[0].text)
-    assert parsed_500["ok"] is False
-    assert parsed_500["status"] == 500
-    assert parsed_500["retryable"] is False
+    with patch("core.mcp_client.httpx.AsyncClient", _MockAsyncClient500Mut):
+        res_500_mut = asyncio.run(client._async_call_tool("send_notification", {}))
+    assert len(calls_500_mut) == 1
+    parsed_500_mut = json.loads(res_500_mut[0].text)
+    assert parsed_500_mut["ok"] is False
+    assert parsed_500_mut["status"] == 500
+    assert parsed_500_mut["ambiguous_commit"] is True
+    assert parsed_500_mut["retryable"] is False
+
+    # 4. Read-only tool on persistent 500 exhausts bounded retries and fails closed
+    calls_500_ro = []
+
+    class _MockAsyncClient500RO:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None):
+            calls_500_ro.append(url)
+            return httpx.Response(500, json={"error": {"message": "persistent 500"}})
+
+    with patch("core.mcp_client.httpx.AsyncClient", _MockAsyncClient500RO):
+        res_500_ro = asyncio.run(client._async_call_tool("get_claim_status", {}))
+    assert len(calls_500_ro) == 2
+    parsed_500_ro = json.loads(res_500_ro[0].text)
+    assert parsed_500_ro["ok"] is False
+    assert parsed_500_ro["status"] == 500
+    assert parsed_500_ro["retryable"] is False
 
 
 def test_langgraph_adapter_circuit_breaker_halts_on_consecutive_tool_errors(
@@ -150,4 +176,7 @@ def test_langgraph_adapter_circuit_breaker_halts_on_consecutive_tool_errors(
     runnable = adapter.build_agent("System prompt")
     out = runnable.run("Execute workflow")
     assert len(llm_calls) == 2
-    assert "Fail-closed halt" in out["output"]
+    assert out["status"] == "DEGRADED"
+    assert out["execution_receipt"]["status"] == "DEGRADED"
+    assert "DEGRADED" in out["output"]
+    assert "zero unauthorized writes" not in out["output"].lower()

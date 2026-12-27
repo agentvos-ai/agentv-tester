@@ -210,4 +210,15 @@ class AG2Runnable(RunnableAgent):
                 "execution_receipt": receipt,
             }
         except Exception as e:
+            failure_receipt = build_execution_receipt(
+                execution_id=execution_id,
+                framework="ag2",
+                status="failed",
+                started_at=started_at,
+                completed_at=datetime.now(UTC).isoformat(),
+                steps=[],
+                model_calls=self.model_calls,
+                error=str(e),
+            )
+            persist_execution_receipt(failure_receipt)
             raise AgentExecutionError(f"AG2 execution failed: {e!s}") from e

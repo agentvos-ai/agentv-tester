@@ -233,17 +233,29 @@ def test_unified_execution_receipts_and_persistence(tmp_path, monkeypatch):
     assert lc_res["execution_receipt"]["model_calls"][0]["provider"] == "mock"
 
     # AG2Runnable emits standardized execution_receipt (mock optional autogen SDK)
-    monkeypatch.setitem(sys.modules, "autogen", MagicMock())
-    from frameworks.ag2_adapter import AG2Runnable
+    from core.registry import _FRAMEWORK_REGISTRY
 
-    mock_assistant = MagicMock()
-    mock_assistant.chat_messages = {}
-    mock_assistant.last_message.return_value = {"content": "ok"}
-    mock_user = MagicMock()
-    ag2_runnable = AG2Runnable(mock_assistant, mock_user, model_calls=[])
-    ag2_res = ag2_runnable.run("Hello")
-    assert ag2_res["execution_receipt"]["framework"] == "ag2"
-    assert ag2_res["execution_receipt"]["status"] == "success"
+    saved_frameworks = dict(_FRAMEWORK_REGISTRY)
+    saved_ag2_mod = sys.modules.get("frameworks.ag2_adapter")
+    monkeypatch.setitem(sys.modules, "autogen", MagicMock())
+    try:
+        from frameworks.ag2_adapter import AG2Runnable
+
+        mock_assistant = MagicMock()
+        mock_assistant.chat_messages = {}
+        mock_assistant.last_message.return_value = {"content": "ok"}
+        mock_user = MagicMock()
+        ag2_runnable = AG2Runnable(mock_assistant, mock_user, model_calls=[])
+        ag2_res = ag2_runnable.run("Hello")
+        assert ag2_res["execution_receipt"]["framework"] == "ag2"
+        assert ag2_res["execution_receipt"]["status"] == "success"
+    finally:
+        if saved_ag2_mod is None:
+            sys.modules.pop("frameworks.ag2_adapter", None)
+        else:
+            sys.modules["frameworks.ag2_adapter"] = saved_ag2_mod
+        _FRAMEWORK_REGISTRY.clear()
+        _FRAMEWORK_REGISTRY.update(saved_frameworks)
 
 
 def test_controlled_failure_profiles_on_acceptance_oracle(tmp_path):

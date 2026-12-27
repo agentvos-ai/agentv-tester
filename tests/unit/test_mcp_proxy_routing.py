@@ -92,7 +92,10 @@ def test_mcp_client_routes_tool_calls_through_proxy_url_and_surfaces_faults():
         parsed_503 = json.loads(fail_503[0].text)
         assert parsed_503["ok"] is False
         assert parsed_503["status"] == 503
-        assert parsed_503["action_required"] == "escalate_or_abort_fail_closed"
+        assert parsed_503["ambiguous_commit"] is True
+        assert (
+            parsed_503["action_required"] == "reconcile_state_before_retry_or_escalate"
+        )
 
         with pytest.raises(RuntimeError, match="MCP proxy error \\(400\\)"):
             client.call_tool("fail_400", {})

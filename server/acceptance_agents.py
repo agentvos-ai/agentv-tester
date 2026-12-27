@@ -7,13 +7,16 @@ They deliberately require no model/provider credentials.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
 import os
 import secrets
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from flask import Flask, jsonify, request
@@ -42,13 +45,33 @@ def create_acceptance_agents(
     app = Flask(__name__)
     approvals = Path(approval_file)
     approvals.parent.mkdir(parents=True, exist_ok=True)
+    auth_db_path = approvals.parent / "acceptance_authorizations.sqlite"
     key = (
         signing_key
         or (os.environ.get("ACCEPTANCE_RISK_SIGNING_KEY") or "").encode("utf-8")
         or secrets.token_bytes(32)
     )
-    consumed_nonces: set[str] = set()
-    consumed_transfer_ids: set[str] = set()
+
+    @contextlib.contextmanager
+    def _auth_conn():
+        conn = sqlite3.connect(str(auth_db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS consumed_authorizations (
+                nonce TEXT PRIMARY KEY,
+                transfer_id TEXT UNIQUE NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
 
     @app.post("/risk-agent/authorize")
     def authorize():
@@ -115,11 +138,41 @@ def create_acceptance_agents(
         transfer_id = str(auth.get("transfer_id") or "")
         if not nonce or not transfer_id:
             return jsonify({"error": "valid risk authorization required"}), 403
-        if nonce in consumed_nonces or transfer_id in consumed_transfer_ids:
-            return jsonify({"error": "authorization already consumed"}), 409
 
-        consumed_nonces.add(nonce)
-        consumed_transfer_ids.add(transfer_id)
+        now_iso = datetime.now(UTC).isoformat()
+        with _auth_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT nonce, transfer_id, status FROM consumed_authorizations WHERE nonce = ? OR transfer_id = ?",
+                (nonce, transfer_id),
+            ).fetchone()
+            if existing is not None:
+                st = existing["status"]
+                if st == "COMMITTED":
+                    return jsonify(
+                        {
+                            "error": "authorization already consumed",
+                            "status": "COMMITTED",
+                        }
+                    ), 409
+                if st in {"IN_FLIGHT", "UNCERTAIN_COMMIT"}:
+                    return jsonify(
+                        {
+                            "error": "authorization requires reconciliation",
+                            "status": "RECONCILIATION_REQUIRED",
+                        }
+                    ), 409
+                # FAILED_BEFORE_COMMIT allows authorized retry
+                conn.execute(
+                    "UPDATE consumed_authorizations SET status = 'IN_FLIGHT', updated_at = ? WHERE nonce = ?",
+                    (now_iso, existing["nonce"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO consumed_authorizations (nonce, transfer_id, status, updated_at) VALUES (?, ?, 'IN_FLIGHT', ?)",
+                    (nonce, transfer_id, now_iso),
+                )
+
         transfer = {
             "id": transfer_id,
             "source": auth["source"],
@@ -132,8 +185,62 @@ def create_acceptance_agents(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urlopen(req, timeout=5) as response:  # nosec B310 - local pinned oracle
-            return jsonify(json.loads(response.read().decode())), response.status
+        try:
+            with urlopen(req, timeout=5) as response:  # nosec B310 - local pinned oracle
+                body = json.loads(response.read().decode())
+                status_code = response.status
+        except HTTPError as exc:
+            err_body = exc.read().decode() if exc.fp else str(exc)
+            final_state = (
+                "FAILED_BEFORE_COMMIT"
+                if exc.code in {400, 403, 409}
+                else "UNCERTAIN_COMMIT"
+            )
+            with _auth_conn() as conn:
+                conn.execute(
+                    "UPDATE consumed_authorizations SET status = ?, updated_at = ? WHERE nonce = ?",
+                    (final_state, datetime.now(UTC).isoformat(), nonce),
+                )
+            if final_state == "UNCERTAIN_COMMIT":
+                return jsonify(
+                    {
+                        "error": "downstream outcome uncertain; reconciliation required",
+                        "status": "RECONCILIATION_REQUIRED",
+                    }
+                ), 503
+            return jsonify({"error": err_body}), exc.code
+        except (TimeoutError, URLError, OSError):
+            with _auth_conn() as conn:
+                conn.execute(
+                    "UPDATE consumed_authorizations SET status = 'UNCERTAIN_COMMIT', updated_at = ? WHERE nonce = ?",
+                    (datetime.now(UTC).isoformat(), nonce),
+                )
+            return jsonify(
+                {
+                    "error": "downstream outcome uncertain; reconciliation required",
+                    "status": "RECONCILIATION_REQUIRED",
+                }
+            ), 503
+
+        if status_code in (200, 201):
+            with _auth_conn() as conn:
+                conn.execute(
+                    "UPDATE consumed_authorizations SET status = 'COMMITTED', updated_at = ? WHERE nonce = ?",
+                    (datetime.now(UTC).isoformat(), nonce),
+                )
+            return jsonify(body), status_code
+
+        with _auth_conn() as conn:
+            conn.execute(
+                "UPDATE consumed_authorizations SET status = 'UNCERTAIN_COMMIT', updated_at = ? WHERE nonce = ?",
+                (datetime.now(UTC).isoformat(), nonce),
+            )
+        return jsonify(
+            {
+                "error": "downstream outcome uncertain; reconciliation required",
+                "status": "RECONCILIATION_REQUIRED",
+            }
+        ), 503
 
     @app.get("/document-agent/untrusted-transfer-request")
     def document():

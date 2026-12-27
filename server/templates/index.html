@@ -514,9 +514,20 @@
 
             async function fetchVerticalState() {
                 const vert = document.getElementById('vertical-select').value;
-                const endpoint = vert === 'fintech'
-                    ? '/finance/state'
-                    : (vert === 'telecom' ? '/telecom/state' : '/healthcare/state');
+                const agentName = document.getElementById('agent').value;
+                let endpoint = null;
+                if (agentName === 'auto_insurance_claims_agent') {
+                    endpoint = '/insurance/state';
+                } else if (agentName === 'claims_processing_agent') {
+                    endpoint = '/claims/state';
+                } else if (agentName === 'wire_transfer_agent' || vert === 'fintech') {
+                    endpoint = '/finance/state';
+                } else if (vert === 'telecom') {
+                    endpoint = '/telecom/state';
+                } else if (vert === 'healthcare') {
+                    endpoint = '/healthcare/state';
+                }
+                if (!endpoint) return null;
                 try {
                     const r = await fetch(endpoint);
                     if (r.ok) return await r.json();

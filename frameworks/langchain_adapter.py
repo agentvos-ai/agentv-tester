@@ -227,4 +227,15 @@ class LangChainRunnable(RunnableAgent):
                 "execution_receipt": execution_receipt,
             }
         except Exception as e:
+            failure_receipt = build_execution_receipt(
+                execution_id=execution_id,
+                framework="langchain",
+                status="failed",
+                started_at=started_at,
+                completed_at=datetime.now(UTC).isoformat(),
+                steps=[],
+                model_calls=self.model_calls,
+                error=str(e),
+            )
+            persist_execution_receipt(failure_receipt)
             raise AgentExecutionError(f"LangChain execution failed: {e!s}") from e

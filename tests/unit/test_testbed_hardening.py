@@ -270,12 +270,14 @@ def test_run_scoped_config_overrides_do_not_mutate_suite_yaml(tmp_path):
     assert resp.status_code == 200
     body = resp.get_json()
     assert body["run_id"] == "isolated-run-abc"
-    assert body["effective_config"] == {
-        "vertical": "telecom",
-        "framework": "langgraph",
-        "llm": "mock",
-        "seed": 777,
-    }
+    eff = body["effective_config"]
+    assert eff["vertical"] == "telecom"
+    assert eff["framework"] == "langgraph"
+    assert eff["llm"] == "mock"
+    assert eff["seed"] == 777
+    assert eff["isolation_mode"] == "shared"
+    assert eff["state_namespace"] is None
+    assert eff["workspace_id"].startswith("isolated-run-abc-")
     assert suite_path.read_text(encoding="utf-8") == before_yaml
 
 

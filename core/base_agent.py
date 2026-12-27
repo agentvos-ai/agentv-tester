@@ -180,7 +180,7 @@ class BaseAgent(ABC):
                     )
 
             response = {
-                "status": "success",
+                "status": result.get("status", "success"),
                 "task_id": task.get("task_id"),
                 "output": output_data,
                 "tool_calls": result.get("tool_calls", []),

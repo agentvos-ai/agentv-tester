@@ -12,6 +12,10 @@ PRIVATE_AUTHORITY_ENV = frozenset(
         "AGENTV_TESTER_ACTION_PRINCIPALS_FILE",
         "AGENTV_TESTER_REVIEWER_TOKEN",
         "AGENTV_TESTER_SOURCE_SIGNING_KEY_FILE",
+        "AGENTV_TESTER_SOURCE_KEYRING_FILE",
+        "AGENTV_TESTER_SOURCE_KEY_ID",
+        "AGENTV_TESTER_SOURCE_SIGNING_ALGORITHM",
+        "ACCEPTANCE_RISK_SIGNING_KEY",
     }
 )
 
@@ -78,7 +82,7 @@ def require_principal(principal, permission):
 
 
 def authorize_operator_action(authorization, permission):
-    """Enforce operator authentication when principals or strict operator auth are configured."""
+    """Enforce operator authentication when principals, strict operator auth, or authoritative mode are configured."""
     principals_file = os.environ.get("AGENTV_TESTER_ACTION_PRINCIPALS_FILE")
     require_auth = os.environ.get(
         "AGENTV_TESTER_REQUIRE_OPERATOR_AUTH", ""
@@ -87,6 +91,13 @@ def authorize_operator_action(authorization, permission):
         "true",
         "yes",
     }
-    if principals_file or require_auth:
+    authoritative_mode = os.environ.get(
+        "AGENTV_TESTER_AUTHORITATIVE_MODE", ""
+    ).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if principals_file or require_auth or authoritative_mode:
         return authenticate_action(authorization, permission)
     return None

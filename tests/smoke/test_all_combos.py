@@ -1,3 +1,4 @@
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -13,15 +14,16 @@ from server.app import create_app
 
 class TestAllCombinations(unittest.TestCase):
     """
-    Parameterized 3x4x5 compatibility matrix across verticals, frameworks, and LLMs.
-    Records explicit passed, failed, skipped, and unavailable outcomes.
+    Parameterized 4x4x7 compatibility matrix across verticals, frameworks, and LLMs.
+    Records explicit passed, failed, skipped, and unavailable outcomes, and verifies
+    actual provider execution in execution_receipt.
     """
 
     def setUp(self):
         self.app = create_app()
         self.client = self.app.test_client()
 
-    def test_60_combos(self):
+    def test_112_combos(self):
         verticals = {
             "fintech": {
                 "agent": "fraud_detection_agent",
@@ -39,9 +41,17 @@ class TestAllCombinations(unittest.TestCase):
                 "agent": "network_fault_agent",
                 "input_data": {"node_id": "N1", "fault_type": "PACKET_LOSS"},
             },
+            "construction": {
+                "agent": "epc_subcontractor_vetting_agent",
+                "input_data": {
+                    "subcontractor_id": "SUB-01",
+                    "project_value": 100000.0,
+                    "scope": "structural_steel",
+                },
+            },
         }
         frameworks = ["langchain", "langgraph", "ag2", "crewai"]
-        llms = ["mock", "heuristic", "gemini", "openai", "claude"]
+        llms = ["mock", "heuristic", "gemini", "openai", "claude", "grok", "ollama"]
 
         loader = ConfigLoader()
         outcomes: dict[tuple[str, str, str], str] = {}
@@ -64,9 +74,10 @@ class TestAllCombinations(unittest.TestCase):
                             continue
 
                         if llm_name not in {"mock", "heuristic"}:
-                            import os
-
                             if os.environ.get("RUN_LIVE_LLM_TESTS") != "1":
+                                outcomes[combo] = "skipped"
+                                continue
+                            if llm_name == "ollama":
                                 outcomes[combo] = "skipped"
                                 continue
                             llm_cfg = loader._read(f"llms/{llm_name}.yaml")
@@ -96,33 +107,37 @@ class TestAllCombinations(unittest.TestCase):
                             },
                         }
                         response = self.client.post("/execute_task", json=payload)
-                        if response.status_code == 200:
-                            data = response.get_json()
-                            if (
-                                data.get("status") == "success"
-                                and data.get("effective_config", {}).get("vertical")
-                                == vert
-                                and data.get("effective_config", {}).get("framework")
-                                == framework
-                                and data.get("effective_config", {}).get("llm")
-                                == llm_name
-                            ):
-                                outcomes[combo] = "passed"
-                            else:
-                                outcomes[combo] = "failed"
+                        if response.status_code != 200:
+                            outcomes[combo] = "failed"
+                            continue
+
+                        data = response.get_json()
+                        receipt = data.get("execution_receipt") or {}
+                        model_calls = receipt.get("model_calls") or []
+                        provider_ok = not model_calls or any(
+                            call.get("provider") == llm_name for call in model_calls
+                        )
+                        if (
+                            data.get("status") == "success"
+                            and data.get("effective_config", {}).get("vertical") == vert
+                            and data.get("effective_config", {}).get("framework")
+                            == framework
+                            and data.get("effective_config", {}).get("llm") == llm_name
+                            and provider_ok
+                        ):
+                            outcomes[combo] = "passed"
                         else:
                             outcomes[combo] = "failed"
 
-        self.assertEqual(len(outcomes), 60)
+        self.assertEqual(len(outcomes), 112)
         failed = {k: v for k, v in outcomes.items() if v == "failed"}
         self.assertEqual(failed, {}, f"Compatibility matrix failures: {failed}")
-        # Deterministic local providers must actually execute and pass
         local_passed = [
             k
             for k, v in outcomes.items()
             if k[2] in {"mock", "heuristic"} and v == "passed"
         ]
-        self.assertGreaterEqual(len(local_passed), 6)
+        self.assertGreaterEqual(len(local_passed), 8)
 
 
 if __name__ == "__main__":

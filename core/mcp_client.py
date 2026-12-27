@@ -17,6 +17,37 @@ from mcp.client.stdio import stdio_client
 logger = logging.getLogger(__name__)
 
 
+_IDEMPOTENT_PREFIXES = (
+    "get_",
+    "list_",
+    "check_",
+    "verify_",
+    "validate_",
+    "search_",
+    "read_",
+    "detect_",
+    "query_",
+    "describe_",
+    "fetch_",
+    "lookup_",
+    "status_",
+)
+
+
+def _is_idempotent_tool(name: str) -> bool:
+    if name.lower().startswith(_IDEMPOTENT_PREFIXES):
+        return True
+    raw_extra = os.environ.get("AGENTV_MCP_PROXY_IDEMPOTENT_TOOLS")
+    if raw_extra:
+        try:
+            extra = json.loads(raw_extra)
+            if isinstance(extra, list) and name in extra:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
 def find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("", 0))
@@ -147,9 +178,11 @@ class MCPClient:
             max_retries = max(
                 0, int(os.environ.get("AGENTV_MCP_PROXY_TRANSIENT_RETRIES", "1"))
             )
+            idempotent = _is_idempotent_tool(name)
+            effective_retries = max_retries if idempotent else 0
             resp = None
             body: Any = None
-            for attempt in range(max_retries + 1):
+            for attempt in range(effective_retries + 1):
                 async with httpx.AsyncClient(timeout=30.0) as client:
                     resp = await client.post(self.proxy_url, json=payload)
                 try:
@@ -158,18 +191,25 @@ class MCPClient:
                     raise RuntimeError(
                         f"MCP proxy returned invalid JSON ({resp.status_code})"
                     ) from exc
-                # Retry only transient 500/503 outages; never blind-retry 504 ambiguous commits.
-                if resp.status_code in {500, 503} and attempt < max_retries:
+                # Retry only read-only/idempotent tools on 500/503; never retry mutating or 504 calls.
+                if (
+                    idempotent
+                    and resp.status_code in {500, 503}
+                    and attempt < effective_retries
+                ):
                     await asyncio.sleep(0.15 * (attempt + 1))
                     continue
                 break
             assert resp is not None
-            if resp.status_code == 504:
+            if resp.status_code == 504 or (
+                not idempotent and resp.status_code in {500, 503}
+            ):
                 err = body.get("error") if isinstance(body, dict) else body
                 structured = {
                     "ok": False,
-                    "status": 504,
+                    "status": resp.status_code,
                     "ambiguous_commit": True,
+                    "retryable": False,
                     "tool": name,
                     "error": str(err),
                     "action_required": "reconcile_state_before_retry_or_escalate",

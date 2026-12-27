@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,19 +32,25 @@ def build_execution_receipt(
     }
     if error is not None:
         receipt["error"] = error
+    canonical = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    receipt["receipt_hash"] = "sha256:" + hashlib.sha256(canonical).hexdigest()
     return receipt
 
 
 def persist_execution_receipt(receipt: dict[str, Any]) -> str | None:
-    """Persist execution receipt JSON when AGENTV_TESTER_EXECUTION_RECEIPTS_DIR is set."""
+    """Persist execution receipt JSON and attach stored_receipt metadata when enabled."""
     receipt_dir = os.environ.get("AGENTV_TESTER_EXECUTION_RECEIPTS_DIR")
     if not receipt_dir:
         return None
     execution_id = str(receipt.get("execution_id") or "exec-unknown")
     destination = Path(receipt_dir).resolve() / "executions" / f"{execution_id}.json"
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(
-        json.dumps(receipt, sort_keys=True, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    raw = json.dumps(receipt, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    destination.write_bytes(raw)
+    receipt["stored_receipt"] = {
+        "name": destination.name,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
     return str(destination)

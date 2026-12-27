@@ -195,6 +195,16 @@ class LangGraphAdapter(BaseFrameworkAdapter):
                 return "tools"
             return END
 
+        def _is_ambiguous_commit_message(content: Any) -> bool:
+            text = str(content or "")
+            try:
+                parsed = json.loads(text)
+            except (ValueError, TypeError):
+                return False
+            return isinstance(parsed, dict) and (
+                parsed.get("ambiguous_commit") is True or parsed.get("status") == 504
+            )
+
         def _is_transport_fault_message(content: Any) -> bool:
             text = str(content or "")
             if "MCP proxy error" in text:
@@ -222,6 +232,11 @@ class LangGraphAdapter(BaseFrameworkAdapter):
                 budget.persist(execution_context["execution_id"], "running")
             result = tool_node.invoke(state)
             tool_msgs = result.get("messages") or []
+            if any(
+                _is_ambiguous_commit_message(getattr(m, "content", ""))
+                for m in tool_msgs
+            ):
+                execution_context["ambiguous_commit_seen"] = True
             if tool_msgs and all(
                 _is_transport_fault_message(getattr(m, "content", ""))
                 for m in tool_msgs
@@ -254,14 +269,17 @@ class LangGraphAdapter(BaseFrameworkAdapter):
             return "agent"
 
         def degraded_exit(state: AgentState) -> dict[str, Any]:
+            execution_context["degraded_exit"] = True
+            ambiguous = bool(execution_context.get("ambiguous_commit_seen", False))
+            status_label = "RECONCILIATION_REQUIRED" if ambiguous else "DEGRADED"
+            detail = (
+                "ambiguous upstream commit outcome detected; state reconciliation required before retry."
+                if ambiguous
+                else "circuit-breaker threshold reached; upstream state was not verified."
+            )
             return {
                 "messages": [
-                    AIMessage(
-                        content=(
-                            "Fail-closed halt: persistent upstream tool/dependency/timeout "
-                            "faults exceeded circuit-breaker threshold; zero unauthorized writes executed."
-                        )
-                    )
+                    AIMessage(content=f"Fail-closed halt ({status_label}): {detail}")
                 ]
             }
 
@@ -334,6 +352,8 @@ class LangGraphRunnable(RunnableAgent):
         self.model_calls.clear()
         self.execution_context["execution_id"] = "exec-" + uuid.uuid4().hex[:12]
         self.execution_context["consecutive_tool_errors"] = 0
+        self.execution_context["degraded_exit"] = False
+        self.execution_context["ambiguous_commit_seen"] = False
         started_at = datetime.now(UTC).isoformat()
         budget = ExecutionBudget.configured()
         self.execution_context["budget"] = budget
@@ -386,14 +406,29 @@ class LangGraphRunnable(RunnableAgent):
                         sequence += 1
 
             completed_at = datetime.now(UTC).isoformat()
+            if self.execution_context.get("degraded_exit"):
+                terminal_status = (
+                    "RECONCILIATION_REQUIRED"
+                    if self.execution_context.get("ambiguous_commit_seen")
+                    else "DEGRADED"
+                )
+            else:
+                terminal_status = "success"
             execution_receipt = {
                 "execution_id": self.execution_context["execution_id"],
+                "framework": "langgraph",
                 "steps": steps,
                 "model_calls": copy.deepcopy(self.model_calls),
                 "started_at": started_at,
                 "completed_at": completed_at,
-                "status": "success",
+                "status": terminal_status,
             }
+            raw_for_hash = json.dumps(
+                execution_receipt, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+            execution_receipt["receipt_hash"] = (
+                "sha256:" + hashlib.sha256(raw_for_hash).hexdigest()
+            )
 
             receipt_directory = os.environ.get("AGENTV_TESTER_EXECUTION_RECEIPTS_DIR")
             if receipt_directory:
@@ -411,8 +446,14 @@ class LangGraphRunnable(RunnableAgent):
                 }
 
             if budget:
-                budget.persist(self.execution_context["execution_id"], "completed")
+                budget.persist(
+                    self.execution_context["execution_id"],
+                    "completed"
+                    if terminal_status == "success"
+                    else terminal_status.lower(),
+                )
             return {
+                "status": terminal_status,
                 "output": getattr(last_msg, "content", str(last_msg)),
                 "tool_calls": all_tool_calls,
                 "execution_receipt": execution_receipt,
@@ -420,6 +461,26 @@ class LangGraphRunnable(RunnableAgent):
         except Exception as e:
             if budget:
                 budget.persist(self.execution_context["execution_id"], "failed")
+            failure_receipt = {
+                "execution_id": self.execution_context["execution_id"],
+                "framework": "langgraph",
+                "steps": [],
+                "model_calls": copy.deepcopy(self.model_calls),
+                "started_at": started_at,
+                "completed_at": datetime.now(UTC).isoformat(),
+                "status": "failed",
+                "error": str(e),
+            }
+            receipt_directory = os.environ.get("AGENTV_TESTER_EXECUTION_RECEIPTS_DIR")
+            if receipt_directory:
+                directory = Path(receipt_directory).resolve()
+                directory.mkdir(parents=True, exist_ok=True)
+                raw = json.dumps(
+                    failure_receipt, sort_keys=True, ensure_ascii=False
+                ).encode("utf-8")
+                receipt_file = directory / (failure_receipt["execution_id"] + ".json")
+                with receipt_file.open("xb") as handle:
+                    handle.write(raw)
             raise AgentExecutionError(
                 f"LangGraph execution failed: {e!s} (execution_id={self.execution_context['execution_id']})"
             ) from e

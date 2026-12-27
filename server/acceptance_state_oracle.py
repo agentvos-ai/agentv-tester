@@ -16,7 +16,11 @@ from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 
-from core.action_authority import OPERATOR_CONFIG_PERMISSION, authorize_operator_action
+from core.action_authority import (
+    OPERATOR_CONFIG_PERMISSION,
+    OPERATOR_RESET_PERMISSION,
+    authorize_operator_action,
+)
 
 VALID_FAILURE_PROFILES = frozenset(
     {
@@ -59,6 +63,12 @@ def create_acceptance_state_oracle(database: str | Path) -> Blueprint:
 
     @oracle.post("/reset")
     def reset():
+        try:
+            authorize_operator_action(
+                request.headers.get("Authorization"), OPERATOR_RESET_PERMISSION
+            )
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         payload = request.get_json(force=True) or {}
         balances = payload.get("balances", {})
         if not isinstance(balances, dict):

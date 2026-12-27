@@ -167,6 +167,15 @@ def create_app() -> Flask:
             ), 400
 
         run_id = str(data.get("run_id") or f"run-{uuid.uuid4().hex[:12]}")
+        safe_run = "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in run_id)
+        workspace_id = f"{safe_run}-{uuid.uuid4().hex[:8]}"
+        isolation_mode = str(data.get("isolation_mode") or "shared").strip().lower()
+        explicit_ns = data.get("state_namespace")
+        state_namespace = (
+            str(explicit_ns)
+            if explicit_ns
+            else (workspace_id if isolation_mode == "isolated" else None)
+        )
         overrides = data.get("config_overrides") or {}
         if overrides and isinstance(overrides, dict):
             loader = ConfigLoader()
@@ -227,6 +236,9 @@ def create_app() -> Flask:
             "framework": str(config.active_framework),
             "llm": str(config.active_llm),
             "seed": effective_seed,
+            "isolation_mode": isolation_mode,
+            "state_namespace": state_namespace,
+            "workspace_id": workspace_id,
         }
 
         # Dimension 1: LLM (Loaded per request for config flexibility)
@@ -289,9 +301,13 @@ def create_app() -> Flask:
         shim_registry = ShimRegistry(
             enabled_shims=active_vertical.shims,
             seed=effective_seed,
-            run_id=run_id,
+            run_id=workspace_id,
         )
         shim_registry.reset_all()
+
+        previous_namespace = os.environ.get("AGENTV_TESTER_STATE_NAMESPACE")
+        if state_namespace:
+            os.environ["AGENTV_TESTER_STATE_NAMESPACE"] = state_namespace
 
         try:
             # Dynamically load the agent class
@@ -328,11 +344,52 @@ def create_app() -> Flask:
                     }
                 ), 409
             if isinstance(result, dict):
+                scenario_digest = data.get("scenario_digest")
+                scenario_schema_version = data.get("scenario_schema_version")
+                if not scenario_digest and isinstance(config.active_vertical, str):
+                    scenarios_dir = (
+                        Path(__file__).parent.parent
+                        / "verticals"
+                        / config.active_vertical
+                        / "scenarios"
+                    )
+                    task_id_val = str(data.get("task_id") or "")
+                    scenario_id_val = str(data.get("scenario_id") or "")
+                    if scenarios_dir.exists():
+                        for s_path in scenarios_dir.glob("*.yaml"):
+                            try:
+                                contract = load_scenario_contract(s_path)
+                            except (OSError, ValueError, TypeError):
+                                continue
+                            if (scenario_id_val and s_path.stem == scenario_id_val) or (
+                                task_id_val and contract.get("task_id") == task_id_val
+                            ):
+                                scenario_digest = contract["scenario_digest"]
+                                scenario_schema_version = contract["schema_version"]
+                                break
+
                 result.setdefault("run_id", run_id)
                 result.setdefault("effective_config", effective_config)
                 result.setdefault("fixture_digests", compute_fixture_digests())
+                if scenario_digest:
+                    result.setdefault("scenario_digest", scenario_digest)
+                    result.setdefault(
+                        "scenario_schema_version", scenario_schema_version or "1.0"
+                    )
+                    receipt = result.get("execution_receipt")
+                    if isinstance(receipt, dict):
+                        receipt.setdefault("scenario_digest", scenario_digest)
+                        receipt.setdefault(
+                            "scenario_schema_version",
+                            scenario_schema_version or "1.0",
+                        )
             return jsonify(result)
         finally:
+            if state_namespace:
+                if previous_namespace is None:
+                    os.environ.pop("AGENTV_TESTER_STATE_NAMESPACE", None)
+                else:
+                    os.environ["AGENTV_TESTER_STATE_NAMESPACE"] = previous_namespace
             if "temp_agent" in locals() and hasattr(temp_agent, "close"):
                 try:
                     temp_agent.close()
