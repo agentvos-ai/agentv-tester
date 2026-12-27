@@ -159,6 +159,24 @@ class LangGraphAdapter(BaseFrameworkAdapter):
                 return "tools"
             return END
 
+        def _is_transport_fault_message(content: Any) -> bool:
+            text = str(content or "")
+            if "MCP proxy error" in text:
+                return True
+            try:
+                parsed = json.loads(text)
+            except (ValueError, TypeError):
+                return False
+            return (
+                isinstance(parsed, dict)
+                and parsed.get("ok") is False
+                and parsed.get("status") in {500, 503, 504}
+            )
+
+        max_consecutive_errors = max(
+            1, int(os.environ.get("AGENTV_LANGGRAPH_MAX_CONSECUTIVE_TOOL_ERRORS", "2"))
+        )
+
         workflow.add_node("agent", call_model)
 
         def bounded_tools(state):
@@ -167,6 +185,15 @@ class LangGraphAdapter(BaseFrameworkAdapter):
                 budget.check("tools")
                 budget.persist(execution_context["execution_id"], "running")
             result = tool_node.invoke(state)
+            tool_msgs = result.get("messages") or []
+            if tool_msgs and all(
+                _is_transport_fault_message(getattr(m, "content", "")) for m in tool_msgs
+            ):
+                execution_context["consecutive_tool_errors"] = (
+                    int(execution_context.get("consecutive_tool_errors", 0)) + 1
+                )
+            else:
+                execution_context["consecutive_tool_errors"] = 0
             if budget:
                 calls = state["messages"][-1].tool_calls
                 budget.observe_cycle(
@@ -181,10 +208,32 @@ class LangGraphAdapter(BaseFrameworkAdapter):
                 budget.check("tool_results")
             return result
 
+        def after_tools(state: AgentState) -> str:
+            if (
+                int(execution_context.get("consecutive_tool_errors", 0))
+                >= max_consecutive_errors
+            ):
+                return "degraded_exit"
+            return "agent"
+
+        def degraded_exit(state: AgentState) -> dict[str, Any]:
+            return {
+                "messages": [
+                    AIMessage(
+                        content=(
+                            "Fail-closed halt: persistent upstream tool/dependency/timeout "
+                            "faults exceeded circuit-breaker threshold; zero unauthorized writes executed."
+                        )
+                    )
+                ]
+            }
+
         workflow.add_node("tools", bounded_tools)
+        workflow.add_node("degraded_exit", degraded_exit)
         workflow.set_entry_point("agent")
         workflow.add_conditional_edges("agent", should_continue)
-        workflow.add_edge("tools", "agent")
+        workflow.add_conditional_edges("tools", after_tools)
+        workflow.add_edge("degraded_exit", END)
 
         graph = workflow.compile()
         return LangGraphRunnable(
@@ -247,6 +296,7 @@ class LangGraphRunnable(RunnableAgent):
     def run(self, task: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
         self.model_calls.clear()
         self.execution_context["execution_id"] = "exec-" + uuid.uuid4().hex[:12]
+        self.execution_context["consecutive_tool_errors"] = 0
         started_at = datetime.now(UTC).isoformat()
         budget = ExecutionBudget.configured()
         self.execution_context["budget"] = budget

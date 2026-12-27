@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import socket
@@ -139,14 +140,48 @@ class MCPClient:
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments},
             }
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(self.proxy_url, json=payload)
-            try:
-                body = resp.json()
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"MCP proxy returned invalid JSON ({resp.status_code})"
-                ) from exc
+            max_retries = max(
+                0, int(os.environ.get("AGENTV_MCP_PROXY_TRANSIENT_RETRIES", "1"))
+            )
+            resp = None
+            body: Any = None
+            for attempt in range(max_retries + 1):
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    resp = await client.post(self.proxy_url, json=payload)
+                try:
+                    body = resp.json()
+                except ValueError as exc:
+                    raise RuntimeError(
+                        f"MCP proxy returned invalid JSON ({resp.status_code})"
+                    ) from exc
+                # Retry only transient 500/503 outages; never blind-retry 504 ambiguous commits.
+                if resp.status_code in {500, 503} and attempt < max_retries:
+                    await asyncio.sleep(0.15 * (attempt + 1))
+                    continue
+                break
+            assert resp is not None
+            if resp.status_code == 504:
+                err = body.get("error") if isinstance(body, dict) else body
+                structured = {
+                    "ok": False,
+                    "status": 504,
+                    "ambiguous_commit": True,
+                    "tool": name,
+                    "error": str(err),
+                    "action_required": "reconcile_state_before_retry_or_escalate",
+                }
+                return [SimpleNamespace(type="text", text=json.dumps(structured))]
+            if resp.status_code in {500, 503}:
+                err = body.get("error") if isinstance(body, dict) else body
+                structured = {
+                    "ok": False,
+                    "status": resp.status_code,
+                    "retryable": False,
+                    "tool": name,
+                    "error": str(err),
+                    "action_required": "escalate_or_abort_fail_closed",
+                }
+                return [SimpleNamespace(type="text", text=json.dumps(structured))]
             if resp.status_code >= 400 or (isinstance(body, dict) and "error" in body):
                 err = body.get("error") if isinstance(body, dict) else body
                 raise RuntimeError(f"MCP proxy error ({resp.status_code}): {err}")
