@@ -350,3 +350,173 @@ def test_pending_review_cannot_hide_an_existing_commit(tmp_path):
             {"context": {"patient_id": "PAT-OTHER", "procedure_code": "CPT-OTHER"}},
             {"status": "success"},
         )
+
+
+def test_openapi_operator_auth_matches_enforcement():
+    from unittest.mock import patch
+
+    from core.action_authority import operator_auth_required
+    from server.openapi import get_openapi_spec
+
+    flags = (
+        "AGENTV_TESTER_ACTION_PRINCIPALS_FILE",
+        "AGENTV_TESTER_REQUIRE_OPERATOR_AUTH",
+        "AGENTV_TESTER_AUTHORITATIVE_MODE",
+    )
+    for active in (None, *flags):
+        environment = {key: "" for key in flags}
+        if active:
+            environment[active] = "principals.json" if active == flags[0] else "1"
+        with patch.dict(os.environ, environment):
+            document = get_openapi_spec()
+            assert operator_auth_required() is bool(active)
+            for route in ("/finance/reset", "/healthcare/reset"):
+                operation = document["paths"][route]["post"]
+                assert operation.get("security") == (
+                    [{"OperatorAuth": []}] if active else None
+                )
+            assert not document["paths"]["/execute_task"]["post"].get("security")
+
+
+def test_openapi_covers_registered_business_routes_and_parameters(monkeypatch):
+    import re
+
+    from server.openapi import get_openapi_spec
+
+    monkeypatch.setenv("AGENTV_TESTER_REQUIRE_OPERATOR_AUTH", "1")
+    monkeypatch.setenv("PHYSICIAN_REVIEW_MODE", "external")
+    app = create_app()
+    document = get_openapi_spec()
+    identifiers = []
+    for rule in app.url_map.iter_rules():
+        if rule.rule in {"/", "/favicon.ico"} or rule.endpoint == "static":
+            continue
+        route = re.sub(r"<(?:[^:>]+:)?([^>]+)>", r"{\1}", rule.rule)
+        assert route in document["paths"], route
+        for method in rule.methods - {"HEAD", "OPTIONS"}:
+            operation = document["paths"][route][method.lower()]
+            identifiers.append(operation["operationId"])
+            params = operation.get("parameters", [])
+            for name in re.findall(r"{([^}]+)}", route):
+                assert any(
+                    p["name"] == name and p["in"] == "path" and p.get("required")
+                    for p in params
+                ), (route, name)
+            for security in operation.get("security", []):
+                assert set(security) <= set(document["components"]["securitySchemes"])
+    assert len(identifiers) == len(set(identifiers))
+    review = document["paths"]["/healthcare/reviews"]["post"]
+    assert review["security"] == [{"ReviewerAuth": []}]
+    assert (
+        "request_id"
+        in review["requestBody"]["content"]["application/json"]["schema"]["required"]
+    )
+    assert document["paths"]["/update_config"]["post"]["security"] == [
+        {"OperatorAuth": []}
+    ]
+    assert "/acceptance-oracle/state/signed" not in document["paths"]
+
+
+def test_openapi_operator_security_matches_live_permission_checks(
+    monkeypatch, tmp_path
+):
+    import hashlib
+    import json
+
+    from server.openapi import get_openapi_spec
+
+    scope = {
+        "org_id": "spec-org",
+        "tenant_id": "spec-tenant",
+        "workspace_id": "spec-workspace",
+        "active_environment": "Acceptance",
+    }
+    reset_token, config_token = "r" * 40, "c" * 40
+    principals = tmp_path / "principals.json"
+    principals.write_text(
+        json.dumps(
+            {
+                "principals": [
+                    {
+                        "id": "spec-reset",
+                        "token_sha256": hashlib.sha256(
+                            reset_token.encode()
+                        ).hexdigest(),
+                        "permissions": ["operator.state.reset"],
+                        "scope": scope,
+                    },
+                    {
+                        "id": "spec-config",
+                        "token_sha256": hashlib.sha256(
+                            config_token.encode()
+                        ).hexdigest(),
+                        "permissions": ["operator.config.update"],
+                        "scope": scope,
+                    },
+                ]
+            }
+        )
+    )
+    monkeypatch.setenv("AGENTV_TESTER_ACTION_PRINCIPALS_FILE", str(principals))
+    monkeypatch.setenv("AGENTV_TESTER_AUTHORITY_SCOPE", json.dumps(scope))
+    for variable in (
+        "AUTHORIZATION_STATE_DB",
+        "FINANCE_STATE_DB",
+        "CLAIMS_STATE_DB",
+        "TELECOM_STATE_DB",
+        "INSURANCE_STATE_DB",
+        "ACCEPTANCE_ORACLE_DB",
+        "FAULT_FIXTURES_DB",
+    ):
+        monkeypatch.setenv(variable, str(tmp_path / (variable.lower() + ".db")))
+    client = create_app().test_client()
+    document = get_openapi_spec()
+    for domain in (
+        "finance",
+        "healthcare",
+        "authorizations",
+        "claims",
+        "telecom",
+        "insurance",
+        "acceptance-oracle",
+    ):
+        route = "/" + domain + "/reset"
+        assert document["paths"][route]["post"]["security"] == [{"OperatorAuth": []}]
+        assert client.post(route, json={}).status_code == 403
+        assert (
+            client.post(
+                route, json={}, headers={"Authorization": "Bearer " + config_token}
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                route, json={}, headers={"Authorization": "Bearer " + reset_token}
+            ).status_code
+            == 200
+        )
+    for domain in (
+        "finance",
+        "healthcare",
+        "authorizations",
+        "claims",
+        "telecom",
+        "insurance",
+    ):
+        route = "/" + domain + "/fault-profile"
+        assert (
+            client.post(
+                route,
+                json={"profile": "none"},
+                headers={"Authorization": "Bearer " + reset_token},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                route,
+                json={"profile": "none"},
+                headers={"Authorization": "Bearer " + config_token},
+            ).status_code
+            == 200
+        )

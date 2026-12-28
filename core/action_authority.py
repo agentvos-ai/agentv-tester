@@ -81,8 +81,8 @@ def require_principal(principal, permission):
     return principal
 
 
-def authorize_operator_action(authorization, permission):
-    """Enforce operator authentication when principals, strict operator auth, or authoritative mode are configured."""
+def operator_auth_required():
+    """Single predicate shared by route enforcement and the OpenAPI contract."""
     principals_file = os.environ.get("AGENTV_TESTER_ACTION_PRINCIPALS_FILE")
     require_auth = os.environ.get(
         "AGENTV_TESTER_REQUIRE_OPERATOR_AUTH", ""
@@ -98,6 +98,11 @@ def authorize_operator_action(authorization, permission):
         "true",
         "yes",
     }
-    if principals_file or require_auth or authoritative_mode:
+    return bool(principals_file or require_auth or authoritative_mode)
+
+
+def authorize_operator_action(authorization, permission):
+    """Enforce the authentication advertised by the operator API contract."""
+    if operator_auth_required():
         return authenticate_action(authorization, permission)
     return None
