@@ -1,4 +1,6 @@
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+
+import requests
 
 import verticals  # noqa: F401
 from core.registry import get_agent_class
@@ -83,5 +85,9 @@ def test_cloudflare_worker_isolate_mock():
     assert len(mock_cf.buffer) == 100
 
     # Offline flush handling (fails gracefully without exception)
-    flushed = mock_cf.flush_background()
-    assert isinstance(flushed, bool)
+    with patch(
+        "mcp_servers.cloudflare_worker_mock.requests.post",
+        side_effect=requests.Timeout("simulated timeout"),
+    ):
+        flushed = mock_cf.flush_background()
+    assert flushed is False
