@@ -1,0 +1,18 @@
+minimum_pre_commit_version: '4.0.0'
+
+repos:
+  - repo: local
+    hooks:
+      - id: bandit
+        name: Bandit Python security checks
+        entry: bandit --severity-level high --confidence-level medium --
+        language: system
+        types: [python]
+        stages: [pre-commit]
+      - id: codeql
+        name: CodeQL Python security analysis
+        entry: python scripts/codeql_pre_commit.py
+        language: system
+        types: [python]
+        pass_filenames: false
+        stages: [pre-commit]

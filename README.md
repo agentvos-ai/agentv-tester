@@ -73,6 +73,26 @@ For detailed instructions on setup, configuration, and adding new components, se
    ```
 
 
+## Security pre-commit hooks
+
+Install Bandit and pre-commit in your development environment, and add the
+[CodeQL CLI bundle](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/scan-from-the-command-line/set-up-codeql-cli)
+to your PATH or extract the bundle into `.agent_workspace/tools`. Then install the Git hook.
+
+```sh
+python -m pip install pre-commit bandit
+pre-commit install
+```
+
+On Python changes, Bandit checks staged files for high-severity findings with at
+least medium confidence. CodeQL runs the standard Python code-scanning suite
+against a temporary copy of the entire staged tree. It blocks the commit if
+there are findings, a scanner error, or the CLI is missing. CodeQL can take
+longer because it builds and analyzes a database for each run.
+
+With your changes staged, run either check directly using
+`pre-commit run bandit` or `pre-commit run codeql`.
+
 ## Generic LangGraph execution budgets
 
 Set `AGENTV_TESTER_RUN_TIMEOUT_SECONDS` to enable an elapsed-time budget for each LangGraph execution. `AGENTV_TESTER_MODEL_CALL_TIMEOUT_SECONDS` caps each OpenAI-compatible model request (default 300 seconds when enabled); requests use the smaller remaining budget and disable automatic retries. `AGENTV_TESTER_MAX_REPEATED_TOOL_CYCLES` defaults to 3 consecutive identical tool/argument/result cycles. Changing results reset the counter. Values must be positive, finite, and valid before execution.
