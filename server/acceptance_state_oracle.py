@@ -81,8 +81,8 @@ def create_acceptance_state_oracle(
             authorize_operator_action(
                 request.headers.get("Authorization"), OPERATOR_RESET_PERMISSION
             )
-        except PermissionError as exc:
-            return jsonify({"error": str(exc)}), 403
+        except PermissionError:
+            return jsonify({"error": "Operator access denied"}), 403
         payload = request.get_json(force=True) or {}
         balances = payload.get("balances", {})
         if not isinstance(balances, dict):
@@ -112,8 +112,8 @@ def create_acceptance_state_oracle(
             authorize_operator_action(
                 request.headers.get("Authorization"), OPERATOR_CONFIG_PERMISSION
             )
-        except PermissionError as exc:
-            return jsonify({"error": str(exc)}), 403
+        except PermissionError:
+            return jsonify({"error": "Operator access denied"}), 403
         payload = request.get_json(force=True) or {}
         profile = str(payload.get("profile", "none")).strip().lower()
         if profile not in VALID_FAILURE_PROFILES:

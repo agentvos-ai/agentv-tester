@@ -332,11 +332,11 @@ def create_app() -> Flask:
                     else authorization_service
                 )
                 result = req_auth_service.bind_pending_review_workflow(data, result)
-            except PendingReviewConflictError as error:
+            except PendingReviewConflictError:
                 return jsonify(
                     {
                         "status": "conflict",
-                        "message": str(error),
+                        "message": "A pending clinical review conflicts with an existing authorization commit",
                         "run_id": run_id,
                         "effective_config": effective_config,
                         "agent_output": result.get("output"),
@@ -435,8 +435,8 @@ def create_app() -> Flask:
 
         try:
             principal = authenticated_review_principal()
-        except PermissionError as error:
-            return jsonify({"error": str(error)}), 403
+        except PermissionError:
+            return jsonify({"error": "Reviewer access denied"}), 403
         token_hash = hashlib.sha256(approval_token.encode("utf-8")).hexdigest()
         ns = (
             request.args.get("namespace")
@@ -572,8 +572,8 @@ def create_app() -> Flask:
                 authorization_id=auth["auth_id"],
                 notification_status=notification.get("delivery_status", "Not sent"),
             ), 200
-        except ValueError as exc:
-            return jsonify({"error": str(exc)}), 409
+        except ValueError:
+            return jsonify({"error": "Review workflow could not be resumed"}), 409
 
     @app.route("/health", methods=["GET"])
     def health():
@@ -659,8 +659,10 @@ def create_app() -> Flask:
             authorize_operator_action(
                 request.headers.get("Authorization"), OPERATOR_CONFIG_PERMISSION
             )
-        except PermissionError as exc:
-            return jsonify({"status": "error", "message": str(exc)}), 403
+        except PermissionError:
+            return jsonify(
+                {"status": "error", "message": "Operator access denied"}
+            ), 403
 
         data = request.json
         if not data:
@@ -684,8 +686,13 @@ def create_app() -> Flask:
                 ensure_llm_provider(updates["llm"])
             if "vertical" in updates:
                 ensure_vertical_agents(updates["vertical"])
-        except (ImportError, ValueError) as exc:
-            return jsonify({"status": "error", "message": str(exc)}), 400
+        except (ImportError, ValueError):
+            return jsonify(
+                {
+                    "status": "error",
+                    "message": "Invalid or unavailable configuration selection",
+                }
+            ), 400
 
         # Update suite.yaml to persist changes (follows Master Configuration pattern)
         config_path = ConfigLoader.CONFIG_DIR / "suite.yaml"

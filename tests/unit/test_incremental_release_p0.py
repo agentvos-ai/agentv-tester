@@ -4,6 +4,8 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import pytest
+
 from core.mcp_client import MCPClient
 from mcp_servers.healthcare_mcp import server as healthcare_mcp
 from server.app import create_app
@@ -103,6 +105,35 @@ def test_p0_2_configured_db_paths_are_namespace_scoped_storage_roots(
     auth_b = AuthorizationStateService(namespace="ns-b")
     assert auth_a.db_path != auth_b.db_path
     assert auth_a.db_path.parent.name == "ns-a"
+
+
+def test_namespaced_state_services_reject_redirected_database_directory(tmp_path):
+    namespaces = tmp_path / "namespaces"
+    namespaces.mkdir()
+    other_namespace = namespaces / "ns-other"
+    other_namespace.mkdir()
+    try:
+        (namespaces / "ns-a").symlink_to(other_namespace, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip(
+                "Creating directory symlinks requires additional Windows privileges"
+            )
+        raise
+
+    db_path = tmp_path / "state.sqlite"
+    for create_service in (FinanceStateService, AuthorizationStateService):
+        with pytest.raises(ValueError, match="Invalid namespace database path"):
+            create_service(db_path=db_path, namespace="ns-a")
+    with pytest.raises(ValueError, match="Invalid namespace database path"):
+        DomainStateService(
+            "claims",
+            "synthetic_claims.json",
+            "CLAIMS_STATE_DB",
+            db_path=db_path,
+            namespace="ns-a",
+        )
+    assert not (other_namespace / db_path.name).exists()
 
 
 def test_p0_3_isolated_hitl_workflow_polls_and_resumes_in_original_namespace(

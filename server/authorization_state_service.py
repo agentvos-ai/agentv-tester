@@ -30,6 +30,7 @@ from core.action_authority import (
     authorize_operator_action,
 )
 from server.fault_fixtures import VALID_FAULT_PROFILES, FaultFixtureStore
+from server.state_db_path import resolve_state_db_path
 
 load_dotenv()
 
@@ -97,13 +98,7 @@ class AuthorizationStateService:
         self._index_db_path = (
             base_path.parent / "hitl_namespace_index.sqlite"
         ).resolve()
-        if ns and ns != "default":
-            safe_ns = "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in ns)
-            self.db_path = (
-                base_path.parent / "namespaces" / safe_ns / base_path.name
-            ).resolve()
-        else:
-            self.db_path = base_path.resolve()
+        self.db_path = resolve_state_db_path(base_path, self.namespace)
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._index_db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1294,8 +1289,8 @@ def create_authorization_state_blueprint(
             authorize_operator_action(
                 request.headers.get("Authorization"), OPERATOR_RESET_PERMISSION
             )
-        except PermissionError as exc:
-            return jsonify({"error": str(exc)}), 403
+        except PermissionError:
+            return jsonify({"error": "Operator access denied"}), 403
         resolved = _resolve_service()
         FaultFixtureStore().reset("healthcare", resolved.namespace)
         FaultFixtureStore().reset("authorizations", resolved.namespace)
@@ -1360,8 +1355,8 @@ def create_authorization_state_blueprint(
             authorize_operator_action(
                 request.headers.get("Authorization"), OPERATOR_CONFIG_PERMISSION
             )
-        except PermissionError as exc:
-            return jsonify({"error": str(exc)}), 403
+        except PermissionError:
+            return jsonify({"error": "Operator access denied"}), 403
         resolved = _resolve_service()
         payload = request.get_json(force=True) or {}
         profile = str(payload.get("profile", "none")).strip().lower()
@@ -1448,8 +1443,8 @@ def create_authorization_state_blueprint(
         if request.method == "POST":
             try:
                 principal = authenticated_review_principal()
-            except PermissionError as error:
-                return jsonify({"error": str(error)}), 403
+            except PermissionError:
+                return jsonify({"error": "Reviewer access denied"}), 403
             reviewer_id = request.form.get("reviewer_id", "").strip()
             reviewer_type = request.form.get("reviewer_type", "").strip()
             disposition = request.form.get("disposition", "").strip().upper()
@@ -1469,10 +1464,9 @@ def create_authorization_state_blueprint(
                     clinical_notes=clinical_notes,
                     authenticated_principal=principal,
                 )
-            except (ValueError, PermissionError) as exc:
+            except (ValueError, PermissionError):
                 return render_template_string(
-                    "<h1>Review could not be submitted.</h1><p>{{ error }}</p>",
-                    error=str(exc),
+                    "<h1>Review could not be submitted.</h1>"
                 ), 409
             return render_template_string(
                 "<h1>Review submitted</h1><p>The authorization workflow may now continue.</p>"
@@ -1504,8 +1498,8 @@ def create_authorization_state_blueprint(
     def record_review():
         try:
             principal = authenticated_review_principal()
-        except PermissionError as error:
-            return jsonify({"error": str(error)}), 403
+        except PermissionError:
+            return jsonify({"error": "Reviewer access denied"}), 403
         payload = request.get_json(force=True) or {}
         if not isinstance(payload, dict) or "authenticated_principal" in payload:
             return jsonify({"error": "Invalid review payload"}), 400
@@ -1531,10 +1525,10 @@ def create_authorization_state_blueprint(
         if req_id:
             try:
                 completed = resolved.complete_human_review_request(**payload)
-            except PermissionError as exc:
-                return jsonify({"error": str(exc)}), 403
-            except ValueError as exc:
-                return jsonify({"error": str(exc)}), 409
+            except PermissionError:
+                return jsonify({"error": "Reviewer access denied"}), 403
+            except ValueError:
+                return jsonify({"error": "Review could not be recorded"}), 409
             return jsonify({"status": "recorded", **completed}), 200 if completed[
                 "idempotent"
             ] else 201

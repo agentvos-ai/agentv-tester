@@ -515,17 +515,15 @@ def submit_authorization_decision(
             criteria_met=criteria_met,
         )
         auth_id = record["authorization_id"]
-        logger.info(
-            f"Prior-auth {auth_id} committed to durable state for {patient_id}: {decision}"
-        )
+        logger.info("Prior authorization committed to durable state")
         return {
             "auth_id": auth_id,
             "status": "completed" if clean_decision == "APPROVE" else "denied",
             "record": record,
         }
-    except (ValueError, PermissionError, sqlite3.Error, OSError) as e:
-        logger.error(f"Failed to commit authorization for {patient_id}: {e}")
-        return {"status": "failed", "error": str(e)}
+    except (ValueError, PermissionError, sqlite3.Error, OSError):
+        logger.error("Failed to commit prior authorization")
+        return {"status": "failed", "error": "Failed to commit prior authorization"}
 
 
 @mcp.tool()

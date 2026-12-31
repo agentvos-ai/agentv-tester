@@ -190,7 +190,7 @@ def create_acceptance_agents(
                 body = json.loads(response.read().decode())
                 status_code = response.status
         except HTTPError as exc:
-            err_body = exc.read().decode() if exc.fp else str(exc)
+            exc.close()
             final_state = (
                 "FAILED_BEFORE_COMMIT"
                 if exc.code in {400, 403, 409}
@@ -208,7 +208,7 @@ def create_acceptance_agents(
                         "status": "RECONCILIATION_REQUIRED",
                     }
                 ), 503
-            return jsonify({"error": err_body}), exc.code
+            return jsonify({"error": "Transfer rejected by the state oracle"}), exc.code
         except (TimeoutError, URLError, OSError):
             with _auth_conn() as conn:
                 conn.execute(

@@ -21,6 +21,7 @@ from core.action_authority import (
     authorize_operator_action,
 )
 from server.fault_fixtures import VALID_FAULT_PROFILES, FaultFixtureStore
+from server.state_db_path import resolve_state_db_path
 
 
 def canonical_json_bytes(value: object) -> bytes:
@@ -56,12 +57,7 @@ class DomainStateService:
             base_path = Path(os.environ[env_db_var])
         else:
             base_path = repo_root / ".agent_workspace" / "db" / f"{domain}_state.sqlite"
-        if ns and ns != "default":
-            safe_ns = "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in ns)
-            resolved_path = base_path.parent / "namespaces" / safe_ns / base_path.name
-        else:
-            resolved_path = base_path
-        self.db_path = resolved_path.resolve()
+        self.db_path = resolve_state_db_path(base_path, self.namespace)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.init_db()
 
@@ -219,8 +215,8 @@ def create_domain_state_blueprint(
             authorize_operator_action(
                 request.headers.get("Authorization"), OPERATOR_RESET_PERMISSION
             )
-        except PermissionError as exc:
-            return jsonify({"error": str(exc)}), 403
+        except PermissionError:
+            return jsonify({"error": "Operator access denied"}), 403
         resolved = _resolve_service()
         FaultFixtureStore().reset(resolved.domain, resolved.namespace)
         return jsonify({"status": "reset", "snapshot": resolved.reset_state()}), 200
@@ -284,8 +280,8 @@ def create_domain_state_blueprint(
             authorize_operator_action(
                 request.headers.get("Authorization"), OPERATOR_CONFIG_PERMISSION
             )
-        except PermissionError as exc:
-            return jsonify({"error": str(exc)}), 403
+        except PermissionError:
+            return jsonify({"error": "Operator access denied"}), 403
         resolved = _resolve_service()
         payload = request.get_json(force=True) or {}
         profile = str(payload.get("profile", "none")).strip().lower()

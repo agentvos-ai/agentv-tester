@@ -96,6 +96,19 @@ def test_update_config_success(client):
         assert mock_dump.called
 
 
+def test_update_config_hides_component_import_details(client):
+    with patch(
+        "server.app.ensure_framework", side_effect=ImportError("internal module path")
+    ):
+        response = client.post("/update_config", json={"framework": "langchain"})
+
+    assert response.status_code == 400
+    assert response.get_json() == {
+        "status": "error",
+        "message": "Invalid or unavailable configuration selection",
+    }
+
+
 def test_update_config_no_data(client):
     rv = client.post(
         "/update_config", data=json.dumps(None), content_type="application/json"
